@@ -2630,6 +2630,11 @@
           "q": "最终 Ubuntu 确认运行是否复现首轮归因，报告百分比错误如何处理？",
           "answer": "Run 46009424543（9774e9562fb7da56d67480bb60ec58e70bbe21f3）workflow success，GitHub Actions runner 1000009244，Node v22.23.5，linux-x64。独立复核原始 JSON SHA=cf016e9c95d833fb5fa8c6fa23cec463e0854d8231f8d6fa5c8cf2234c31f081：27 个正式 index、54 个 Explore、3 个预热全部有效，完整 77/1138/1963 图，零 skipped/errors、全部 lease not-locked、index/lease native 路径及交叉 native SHA 正确、两查询输出跨 arm 一致。before index=3213.4ms、after=3466.5ms，标准 (after/before-1)*100 为 +7.9%；cross=3233.0ms，为 +0.6%；Explore before=246.9ms、after=245.7ms，为 -0.5%。Java AST 317→547ms（+230ms）、parse 374→600ms（+226ms）。复现首轮 +8.3%/+0.5%/+0.2% 的归因；两轮均低于本诊断参考的 index 15% 和 explore 20% 阈值，但不是正式 Architecture CI verdict。",
           "note": "原成功 workflow 的 summary.comparisons 在 percent 已乘 100 后又 roundPercent 乘 1000/10，导致 787.6%/-48.6%/61.0% 十倍显示错误；该字段不得引用，原始 rows 和 medians 不受影响，已由独立 verified-summary.json 保存修正。新增导出 percentChange 红绿回归，统一三处换算；仅提交诊断器、测试和 roadmap，并最后触发同协议确认，不改采样协议、阈值、产品实现、正式 CI 或 main。A 诊断至此可结束，1-9-15-4 保持 pending，不自动进入优化或后续节点。"
+        },
+        {
+          "q": "百分比显示修复后的最终确认运行是否完成 A 诊断？",
+          "answer": "Run 46015741989 在 ddcb612f96d5dbc90dbbd2b2c2ab69faa254b0da 成功完成，临时分支远端已确认指向同一提交；此前 push 只是 SSH 响应中断，提交并未丢失。原始 JSON SHA=e95e4b925dac7f7481964d0c85b31c226291566dfea0be4e43b583d2d08636a2，runner=GitHub Actions 1000009248、linux-x64、Node v22.23.5。before index=3222.6ms、after=3490.0ms（正确显示 +8.3%）、cross=3241.0ms（+0.6%）；Explore 254.5→256.05ms（+0.6%）；Java AST 318→549ms（+231ms），parse 376→601ms（+225ms）。27 正式 index/54 Explore/3 预热，全部 77/1138/1963、零 skipped/errors、lease not-locked、native 来源路径/SHA 及跨 arm Explore 输出一致。A 三臂同 runner 诊断完成；不将其等同正式 CI 验收或修改 CI 状态，不自动优化。",
+          "note": "修复仅诊断器、Node 定向测试和 roadmap 过程记录；正式 CI 阈值/基线/重复次数/产品实现均未改，tmp 未纳入提交。三次完整原始测量（46007995076 原始汇总失败但样本有效、46009424543 百分比十倍显示错误已独立纠正、46015741989 全绿）支持相同方向结论。1-9-15-4 仍 pending，不进入 1-9-15-5/6，不创建 PR/推 main。"
         }
       ],
       "notes": "受限 ResolutionAccessModel.getMetadata()、私有 hydration、pre-prewarm 三态路由、唯一精确匹配、父类审计、declared-return、终态弃权、legacy fallback 阻断及 malformed metadata；需回归 Kotlin、P0a Python 和 non-Java resolver。",
@@ -2673,7 +2678,7 @@
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-11-27 22:24:37",
+    "updated": "2026-11-30 11:23:10",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [
