@@ -2635,6 +2635,28 @@
           "q": "百分比显示修复后的最终确认运行是否完成 A 诊断？",
           "answer": "Run 46015741989 在 ddcb612f96d5dbc90dbbd2b2c2ab69faa254b0da 成功完成，临时分支远端已确认指向同一提交；此前 push 只是 SSH 响应中断，提交并未丢失。原始 JSON SHA=e95e4b925dac7f7481964d0c85b31c226291566dfea0be4e43b583d2d08636a2，runner=GitHub Actions 1000009248、linux-x64、Node v22.23.5。before index=3222.6ms、after=3490.0ms（正确显示 +8.3%）、cross=3241.0ms（+0.6%）；Explore 254.5→256.05ms（+0.6%）；Java AST 318→549ms（+231ms），parse 376→601ms（+225ms）。27 正式 index/54 Explore/3 预热，全部 77/1138/1963、零 skipped/errors、lease not-locked、native 来源路径/SHA 及跨 arm Explore 输出一致。A 三臂同 runner 诊断完成；不将其等同正式 CI 验收或修改 CI 状态，不自动优化。",
           "note": "修复仅诊断器、Node 定向测试和 roadmap 过程记录；正式 CI 阈值/基线/重复次数/产品实现均未改，tmp 未纳入提交。三次完整原始测量（46007995076 原始汇总失败但样本有效、46009424543 百分比十倍显示错误已独立纠正、46015741989 全绿）支持相同方向结论。1-9-15-4 仍 pending，不进入 1-9-15-5/6，不创建 PR/推 main。"
+        },
+        {
+          "q": "A 诊断后选择哪条仅归因的后续路径？",
+          "answer": "Human 选择 B：复核正式 Architecture CI 失败与同 runner 诊断约 +8% 的差异。优先读取正式运行原始 index/Explore 样本、提交内基线及运行环境，与固定三臂协议比较；不改产品实现、阈值、基线、重复次数、超时、断言或 continue-on-error，不自动重跑 CI，不验收节点或进入后续节点。重点区分陈旧基线、runner/负载漂移与已复现的 native Java 提取成本，不能相互抵销。",
+          "note": ""
+        },
+        {
+          "q": "正式 Architecture 约 +19%～20% 与同 runner 诊断约 +8% 的差距如何解释？",
+          "answer": "四组完整 Ubuntu 三臂诊断 46007995076、46009424543、46015741989、46346760937 的 before/after index 分别为 3222.6/3491.6（+8.3%）、3213.4/3466.5（+7.9%，独立修正原十倍显示字段）、3222.6/3490.0（+8.3%）、2712.6/2909.8ms（+7.3%），同 runner 相对增量 7.3%～8.3%、中位数 8.1%；candidate TS+baseline native 相对 before 仅 +0.5%～0.6%，Explore 为 -1.1%～+0.6%。支持固定 Petclinic、默认关闭 overload 下可测增量主要在 native Java extraction/metadata，不支持把默认关闭解释为无新增成本。正式 CI 的固定比较分母仍是旧锚点 2948ms（3 轮、Ubuntu24/20261101.360、Node 22.22.2），而非同 runner before：32ff335/45988293714 attempt1 为 3555ms（+20.6%，Index FAIL），attempt2 为 3284ms（+11.4%，PASS）；827bfa1/45991351227 attempt1 为 3543ms（+20.2%，FAIL），attempt2 为 3517ms（+19.3%，FAIL）。32ff335..827bfa1 仅 roadmap 文档变化，故相同产品实现可跨阈值。较慢诊断中 paired before 3222.6 比旧锚点约 +9.3%，after 相对 paired before +8.3%，乘法合成 after/anchor 约 +18.4%；正式最新失败 3517ms 与诊断 after 3490ms 只差约 0.8%。有限结论：真实且可重复的相对 native 成本与跨 runner 绝对耗时/固定旧锚点漂移共同解释两种百分比；不证明失败是纯噪声，不证明镜像版本为唯一根因，不替代正式 CI verdict，不授权 re-baseline。",
+          "note": "失败 827bfa1 两 attempt 的 index 范围 3521～3557ms、3489～3599ms，范围倍率约 1.010/1.032，非一两个离群样本推动中位数；通过 32ff335 attempt2 范围 2903～3985ms，波动更大。诊断同镜像 ubuntu26/20261122.9.1 同时出现 before 3222.6 与 2712.6ms，因此只有环境相关性；正式日志缺 CPU、steal time、实时负载、逐轮完整图/native SHA/lease 回执，无法精确把失败 ms 分摊给主机与代码。协议差异也保留：正式复用 clone、连续九轮、无三臂 Latin rotation，诊断每臂显式预热、干净 archive 和逐轮回执；未发现错误语料证据。Explore 的正式候选核对均通过红线。本次仅追加只读归因，不改产品、CI workflow、阈值、基线、重复次数或统计；未重跑正式 CI，1-9-15-4 仍 pending，不进入 1-9-15-5/6。修正 46009424543 过程元数据：Jobs API 是 job 140540827905、runner 1000009247，旧记录 1000009244 不可引用；46346760937 raw SHA=98469b8483aec3b7e54ce47e35ae5a04b79692c789a53b8a5a0be00964522709。未 commit/push，避免 push 触发的诊断再次自动采样。"
+        },
+        {
+          "q": "最终 Ubuntu 确认运行是否复现首轮归因，报告百分比错误如何处理？",
+          "answer": "",
+          "note": "retracted: 原成功 workflow 的 summary.comparisons 在 percent 已乘 100 后又 roundPercent 乘 1000/10，导致 787.6%/-48.6%/61.0% 十倍显示错误；该字段不得引用，原始 rows 和 medians 不受影响，已由独立 verified-summary.json 保存修正。新增导出 percentChange 红绿回归，统一三处换算；仅提交诊断器、测试和 roadmap，并最后触发同协议确认，不改采样协议、阈值、产品实现、正式 CI 或 main。A 诊断至此可结束，1-9-15-4 保持 pending，不自动进入优化或后续节点。",
+          "retracted": true,
+          "retracts": "34f6fc0620e610aa56572c8e2ac023943b1cb4f9d5749cbc4be4cc8fe6c14f4e"
+        },
+        {
+          "q": "最终 Ubuntu 确认运行是否复现首轮归因，报告百分比错误如何处理？",
+          "answer": "Run 46009424543（9774e9562fb7da56d67480bb60ec58e70bbe21f3）workflow success，Jobs API 复核为 job 140540827905、GitHub Actions runner 1000009247，Node v22.23.5，linux-x64。独立复核原始 JSON SHA=cf016e9c95d833fb5fa8c6fa23cec463e0854d8231f8d6fa5c8cf2234c31f081：27 个正式 index、54 个 Explore、3 个预热全部有效，完整 77/1138/1963 图，零 skipped/errors、全部 lease not-locked、index/lease native 路径及交叉 native SHA 正确、两查询输出跨 arm 一致。before index=3213.4ms、after=3466.5ms，标准 (after/before-1)*100 为 +7.9%；cross=3233.0ms，为 +0.6%；Explore before=246.9ms、after=245.7ms，为 -0.5%。Java AST 317→547ms（+230ms）、parse 374→600ms（+226ms）。复现首轮 +8.3%/+0.5%/+0.2% 的归因；两轮均低于本诊断参考的 index 15% 和 explore 20% 阈值，但不是正式 Architecture CI verdict。",
+          "note": "原成功 workflow 的 summary.comparisons 在 percent 已乘 100 后又 roundPercent 乘 1000/10，导致 787.6%/-48.6%/61.0% 十倍显示错误；该字段不得引用，原始 rows 和 medians 不受影响，已由独立 verified-summary.json 保存修正。新增导出 percentChange 红绿回归，统一三处换算；仅提交诊断器、测试和 roadmap，并最后触发同协议确认，不改采样协议、阈值、产品实现、正式 CI 或 main。2026-11-30 B 复核通过 Jobs API 纠正旧过程记录 runner 1000009244 为 1000009247；此更正不改变原始耗时或样本。A 诊断至此可结束，1-9-15-4 保持 pending，不自动进入优化或后续节点。"
         }
       ],
       "notes": "受限 ResolutionAccessModel.getMetadata()、私有 hydration、pre-prewarm 三态路由、唯一精确匹配、父类审计、declared-return、终态弃权、legacy fallback 阻断及 malformed metadata；需回归 Kotlin、P0a Python 和 non-Java resolver。",
@@ -2678,7 +2700,7 @@
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-11-30 11:23:10",
+    "updated": "2026-11-30 11:57:18",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [
