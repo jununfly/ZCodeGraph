@@ -1,28 +1,22 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const Module = require('node:module');
 
 const projectRoot = process.argv[2];
 const pause = process.argv.includes('--pause');
 const failEnqueue = process.argv.includes('--fail-enqueue');
-const fastembedAvailable = !process.argv.includes('--without-vec0');
 const distRoot = path.resolve(__dirname, '../../dist');
-const originalResolveFilename = Module._resolveFilename;
-Module._resolveFilename = function(request, parent, isMain, options) {
-  // Preflight resolves fastembed; it never loads native ONNX. Intercept that
-  // resolution directly, independently of any fastembed on the host machine.
-  if (request === 'fastembed' && fastembedAvailable) return __filename;
-  return originalResolveFilename.call(this, request, parent, isMain, options);
-};
 
 const { CodeGraph } = require(path.join(distRoot, 'index.js'));
 const { createDatabase } = require(path.join(distRoot, 'db/sqlite-adapter.js'));
 const { getDatabasePath } = require(path.join(distRoot, 'db/index.js'));
 const installer = require(path.join(distRoot, 'embedding/installer.js'));
 const originalCheckEmbeddingStatus = installer.checkEmbeddingStatus;
-installer.checkEmbeddingStatus = function(...args) {
+installer.checkEmbeddingStatus = function(root) {
   fs.writeFileSync(path.join(projectRoot, 'embedding-preflight'), 'started');
-  return originalCheckEmbeddingStatus.apply(this, args);
+  // Use the documented probe seam instead of patching Node's resolver. The
+  // real package can be absent from this optional-dependency test environment;
+  // vec0 remains a real file check, and these tests never load native ONNX.
+  return originalCheckEmbeddingStatus.call(this, root, { defaultProbe() {} });
 };
 
 const inputEnded = new Promise((resolve) => {
