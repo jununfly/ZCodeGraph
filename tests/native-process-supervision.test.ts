@@ -9,8 +9,13 @@ import {
   ReplacementGateBusyError,
   type NativeReplacementLease,
 } from '../src/embedding/replacement-gate';
-import { findRustCoreCommand } from '../src/indexing/rust-indexer';
-import { readIndexWriteLeaseDiagnostics } from '../src/indexing/index-write-lease';
+import { findRustCoreCommand, runRustIndexerBorrowingGate } from '../src/indexing/rust-indexer';
+import { readIndexWriteLeaseDiagnostics, acquireIndexWriteLease } from '../src/indexing/index-write-lease';
+import type { FileLock } from '../src/indexing/file-lock';
+import type { IndexOptions, IndexResult } from '../src/extraction';
+import type { issueJavaFinalizationToken } from '../src/db';
+import { rebuildEmbeddingQueue } from '../src/embedding/queue';
+import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import { removeTempDirWithRetries } from './helpers/spawned-process-cleanup';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -73,10 +78,17 @@ describe('native process supervision and crash recovery', () => {
     await removeTempDirWithRetries(projectRoot);
   });
 
-  function spawnOwner(args: string[]): ChildProcess {
+  function spawnOwner(args: string[], env: NodeJS.ProcessEnv = {}): ChildProcess {
     owner = spawn(process.execPath, [OWNER_FIXTURE, ...args], {
       cwd: projectRoot,
-      env: { ...process.env, NODE_OPTIONS: '', ZCG_ENABLE_EMBEDDING: '0', ZCG_RUST_CORE_TEST_SLEEP_MS: '15000' },
+      env: {
+        ...process.env,
+        NODE_OPTIONS: '',
+        ZCG_ENABLE_EMBEDDING: '0',
+        ZCG_RUST_CORE_TEST_SLEEP_MS: '15000',
+        ZCG_TEST_SUPERVISED_WRITER_PID_PATH: path.join(projectRoot, 'writer.pid'),
+        ...env,
+      },
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     owner.stderr.on('data', (chunk) => { ownerStderr += chunk.toString(); });
@@ -161,18 +173,25 @@ describe('native process supervision and crash recovery', () => {
       fs.writeFileSync(path.join(projectRoot, 'new.ts'), 'export function newIndex(): number { return 2; }\n');
       const supervisorPidPath = path.join(projectRoot, 'supervisor.pid');
       const legacyLockPath = path.join(projectRoot, '.zcodegraph', 'zcodegraph.lock');
+      const writerPidPath = path.join(projectRoot, 'writer.pid');
       const child = spawnOwner(['production-index', projectRoot]);
       await vi.waitFor(() => {
         expect(fs.existsSync(legacyLockPath), ownerStderr).toBe(true);
         expect(fs.existsSync(supervisorPidPath), ownerStderr).toBe(true);
+        expect(fs.existsSync(writerPidPath), ownerStderr).toBe(true);
       }, { timeout: 10_000 });
       const supervisorPid = readPid(supervisorPidPath);
+      const writerPid = readPid(writerPidPath);
       const leaseDiagnostics = readIndexWriteLeaseDiagnostics(projectRoot);
       expect(leaseDiagnostics.state, ownerStderr).toBe('active-writer');
-      const writerPid = leaseDiagnostics.owner!.pid;
+      const leaseHelperPid = leaseDiagnostics.owner!.pid;
       ownedPids.add(supervisorPid);
       ownedPids.add(writerPid);
+      ownedPids.add(leaseHelperPid);
       expect(writerPid).not.toBe(supervisorPid);
+      // Standalone native writers own their lease directly; only an outer
+      // operation introduces a distinct lease-helper process.
+      expect(leaseHelperPid).toBe(writerPid);
       expect(processAlive(writerPid)).toBe(true);
       await expectGateBusy();
 
@@ -189,6 +208,7 @@ describe('native process supervision and crash recovery', () => {
       await vi.waitFor(() => {
         expect(processAlive(supervisorPid), ownerStderr).toBe(false);
         expect(processAlive(writerPid), ownerStderr).toBe(false);
+        expect(processAlive(leaseHelperPid), ownerStderr).toBe(false);
       }, { timeout: 10_000 });
       await expectGateRecovered();
       cg = await CodeGraph.open(projectRoot);
@@ -202,6 +222,154 @@ describe('native process supervision and crash recovery', () => {
     },
     45_000,
   );
+
+  it('keeps the SDK operation lease after the real native writer returns and through queue rebuild', async () => {
+    const cg = await CodeGraph.open(projectRoot);
+    let resumeFinalization!: () => void;
+    const finalizationPaused = new Promise<void>((resolve) => { resumeFinalization = resolve; });
+    let finalizationReached!: () => void;
+    const finalizationStarted = new Promise<void>((resolve) => { finalizationReached = resolve; });
+    let queueRebuilt = false;
+    const evaluate = (cg as unknown as {
+      indexExternalEngineForEvaluation(
+        engine: 'rust',
+        options: IndexOptions,
+        dependencies: {
+          openFinalizationGraph(
+            projectRoot: string,
+            token: ReturnType<typeof issueJavaFinalizationToken>,
+          ): Promise<CodeGraph>;
+          rebuildQueue(db: SqliteDatabase): number;
+        },
+      ): Promise<IndexResult>;
+    }).indexExternalEngineForEvaluation;
+    const operation = evaluate.call(cg, 'rust', {}, {
+      async openFinalizationGraph(root, token) {
+        finalizationReached();
+        await finalizationPaused;
+        const open = (CodeGraph as unknown as {
+          openForJavaFinalization(
+            projectRoot: string,
+            token: ReturnType<typeof issueJavaFinalizationToken>,
+          ): Promise<CodeGraph>;
+        }).openForJavaFinalization;
+        const finalization = await open(root, token);
+        const borrower = (finalization as unknown as { fileLock: FileLock }).fileLock;
+        await borrower.release();
+        await borrower.withLock(() => undefined);
+        await expect(acquireIndexWriteLease(projectRoot)).rejects.toThrow(/active index writer/);
+        return finalization;
+      },
+      rebuildQueue(db) {
+        queueRebuilt = true;
+        return rebuildEmbeddingQueue(db);
+      },
+    });
+    try {
+      await vi.waitFor(() => finalizationStarted);
+      await expect(acquireIndexWriteLease(projectRoot)).rejects.toThrow(/active index writer/);
+      resumeFinalization();
+      const result = await operation;
+      expect(result.success).toBe(true);
+      expect(queueRebuilt).toBe(true);
+      expect(cg.getFile('old.ts')).not.toBeNull();
+      const recovered = await acquireIndexWriteLease(projectRoot);
+      await recovered.release();
+    } catch (error) {
+      resumeFinalization();
+      await operation.catch(() => undefined);
+      throw error;
+    } finally {
+      await cg.closeAndWait();
+    }
+  }, 45_000);
+
+  it('rejects a borrowed index lease on the standalone index command', async () => {
+    const nativeCore = findRustCoreCommand();
+    const output = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(nativeCore.command, [
+        ...nativeCore.argsPrefix, 'index', '--engine', 'rust',
+        '--replacement-gate-externally-held', '--index-write-lease-externally-held',
+        '--project-path', projectRoot, '--index-path', dbPath,
+      ], { cwd: projectRoot, env: { ...process.env, NODE_OPTIONS: '' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', (status) => resolve({ status, stdout, stderr }));
+    });
+    expect(output.status, `${output.stdout}\n${output.stderr}`).toBe(2);
+    expect(output.stderr).toContain('available only through supervised-index');
+  });
+
+  it('fails closed when the internal borrowed writer lacks an active lease or replacement gate', async () => {
+    const nativeCore = findRustCoreCommand();
+    const activeBytes = fs.readFileSync(dbPath);
+    const invoke = async (replacementGate: boolean) => new Promise<{
+      status: number | null;
+      stdout: string;
+      stderr: string;
+    }>((resolve, reject) => {
+      const child = spawn(nativeCore.command, [
+        ...nativeCore.argsPrefix, 'internal-supervised-borrowed-index',
+        'index', '--engine', 'rust',
+        ...(replacementGate ? ['--replacement-gate-externally-held'] : []),
+        '--project-path', projectRoot, '--index-path', dbPath,
+      ], { cwd: projectRoot, env: { ...process.env, NODE_OPTIONS: '' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', (status) => resolve({ status, stdout, stderr }));
+    });
+
+    const withoutLease = await invoke(true);
+    expect(withoutLease.status, withoutLease.stderr).toBe(2);
+    expect(withoutLease.stderr).toContain('requires an active outer OS writer');
+
+    const outer = await acquireIndexWriteLease(projectRoot);
+    try {
+      const withoutGate = await invoke(false);
+      expect(withoutGate.status, `${withoutGate.stdout}\n${withoutGate.stderr}`).toBe(2);
+      expect(withoutGate.stderr).toContain('requires an externally held replacement gate');
+    } finally {
+      await outer.release();
+    }
+    expect(fs.readFileSync(dbPath).equals(activeBytes)).toBe(true);
+  }, 30_000);
+
+  it('keeps the outer operation lease after the borrowed native writer exits', async () => {
+    const child = spawnOwner(['production-index-borrowed', projectRoot], {
+      ZCG_RUST_CORE_TEST_SLEEP_MS: '0',
+    });
+    const supervisorPidPath = path.join(projectRoot, 'supervisor.pid');
+    const writerPidPath = path.join(projectRoot, 'writer.pid');
+    const writerExitedPath = path.join(projectRoot, 'writer-exited');
+    await vi.waitFor(() => {
+      expect(fs.existsSync(writerExitedPath), ownerStderr).toBe(true);
+    }, { timeout: 15_000 });
+    expect(child.exitCode).toBeNull();
+    const supervisorPid = readPid(supervisorPidPath);
+    const writerPid = readPid(writerPidPath);
+    const diagnostics = readIndexWriteLeaseDiagnostics(projectRoot);
+    expect(diagnostics.state).toBe('active-writer');
+    const leaseHelperPid = diagnostics.owner!.pid;
+    expect(new Set([supervisorPid, writerPid, leaseHelperPid]).size).toBe(3);
+    ownedPids.add(supervisorPid);
+    ownedPids.add(writerPid);
+    ownedPids.add(leaseHelperPid);
+    await expect(acquireIndexWriteLease(projectRoot)).rejects.toThrow(/active index writer/);
+    await killOwnerAndWait(child);
+    await vi.waitFor(() => {
+      expect(processAlive(supervisorPid)).toBe(false);
+      expect(processAlive(writerPid)).toBe(false);
+      expect(processAlive(leaseHelperPid)).toBe(false);
+    }, { timeout: 10_000 });
+    const recovered = await acquireIndexWriteLease(projectRoot);
+    await recovered.release();
+  }, 30_000);
 
   it('rejects the first FTS rebuild after the real native descendant commits facts', async () => {
     const nativeCore = findRustCoreCommand();

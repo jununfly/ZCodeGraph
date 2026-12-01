@@ -87,15 +87,34 @@ jobs:
           tests/concurrent-locking.test.ts
           tests/rust-index-engine-cli-failure-safety.test.ts
           tests/index-write-lease.test.ts
+      - name: Verify test fault hooks are absent from ordinary native binaries
+        shell: bash
+        env:
+          ZCG_TEST_FAULT_INJECTION: "0"
+        run: >
+          cargo build --package zcodegraph-core --bins
+          && npx vitest run tests/native-test-hook-gating.test.ts
       - name: Build native fault-injection test fixtures
         shell: bash
+        env:
+          ZCG_TEST_FAULT_INJECTION: "1"
         run: cargo build --package zcodegraph-core --bins --features test-fault-injection
       - name: Verify real native process supervision, crash recovery, and replacement coordination
+        env:
+          ZCG_TEST_FAULT_INJECTION: "1"
         run: >
           npx vitest run
           tests/native-process-supervision.test.ts
           tests/embedding-replacement.test.ts
           tests/mcp-shutdown-coordination.test.ts
+      - name: Verify operation lease and fault-injection build alignment
+        env:
+          ZCG_TEST_FAULT_INJECTION: "1"
+        run: >
+          npx vitest run
+          tests/sdk-rust-hybrid.test.ts
+          tests/index-write-lease.test.ts
+          tests/cli-embedding-operation.test.ts
       - name: Verify visualize (self-contained HTML, isolated fixture)
         run: >
           npx vitest run

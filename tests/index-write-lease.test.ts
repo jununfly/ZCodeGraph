@@ -9,8 +9,10 @@ import {
   readIndexWriteLeaseDiagnostics,
   repairIndexWriteLeaseMetadata,
   IndexWriteLeaseBusyError,
-  type NativeIndexWriteLease,
+  NativeIndexWriteLease,
 } from '../src/indexing/index-write-lease';
+import { FileLock } from '../src/indexing/file-lock';
+import { DatabaseConnection } from '../src/db';
 
 /**
  * ADR-0011 Required verification items 1, 2, 5 and 6 (process-level subset).
@@ -26,21 +28,23 @@ describe('index write lease (native process)', () => {
   let projectRoot: string;
   let rendezvous: string;
   let diagnosticsPath: string;
-  let leases: NativeIndexWriteLease[];
+  let leases: NativeIndexWriteLease[] = [];
 
   beforeEach(() => {
     projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zcg-index-lease-'));
     const store = path.join(projectRoot, '.zcodegraph');
     fs.mkdirSync(store, { recursive: true });
-    // `isInitialized` requires the DB path to exist; unlock never opens it.
-    fs.writeFileSync(path.join(store, 'zcodegraph.db'), '');
+    // Unlock never opens the DB. CodeGraph tests require the complete schema.
+    const initialized = DatabaseConnection.initialize(path.join(store, 'zcodegraph.db'));
+    initialized.close();
+    fs.writeFileSync(path.join(projectRoot, 'sample.ts'), 'export function sample(): number { return 1; }\n');
     rendezvous = path.join(store, 'zcodegraph.lock');
     diagnosticsPath = path.join(store, 'index-lease.diagnostics.json');
     leases = [];
   });
 
   afterEach(async () => {
-    for (const lease of leases.reverse()) {
+    for (const lease of [...leases].reverse()) {
       await lease.release().catch(() => undefined);
     }
     // Windows may hold a handle briefly after a native helper exits.
@@ -70,6 +74,119 @@ describe('index write lease (native process)', () => {
     expect(diagnoseIndexWriteLease(projectRoot)).toBe('not-locked');
     const second = await hold();
     await second.release();
+  }, 30_000);
+
+  it('propagates native unlock failures and preserves the operation error', async () => {
+    const previous = process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+    process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = '4';
+    try {
+      const lock = new FileLock(rendezvous);
+      await expect(lock.withLock(() => undefined)).rejects.toThrow(/native unlock failed.*exit 4/);
+      const operationFailure = new FileLock(rendezvous);
+      await expect(operationFailure.withLock(() => {
+        throw new Error('original operation failed');
+      })).rejects.toThrow('original operation failed');
+    } finally {
+      if (previous === undefined) delete process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+      else process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = previous;
+    }
+    const recovered = await hold();
+    await recovered.release();
+  }, 30_000);
+
+  it('closes the database when an owned lease release fails after an index operation', async () => {
+    const { CodeGraph } = await import('../src/index');
+    const previous = process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+    process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = '4';
+    const cg = await CodeGraph.open(projectRoot);
+    try {
+      await expect(cg.indexAll({ engine: 'typescript' })).rejects.toThrow(
+        /native unlock failed.*exit 4/,
+      );
+      const connection = (cg as unknown as { db: InstanceType<typeof DatabaseConnection> }).db;
+      expect(connection.isOpen()).toBe(true);
+      cg.close();
+      expect(connection.isOpen()).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+      else process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = previous;
+    }
+    const recovered = await hold();
+    await recovered.release();
+  }, 30_000);
+
+  it('closeAndWait reports native release failure and still closes the database', async () => {
+    const { CodeGraph } = await import('../src/index');
+    const previous = process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+    process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = '4';
+    const cg = await CodeGraph.open(projectRoot);
+    const connection = (cg as unknown as { db: InstanceType<typeof DatabaseConnection> }).db;
+    const fileLock = (cg as unknown as { fileLock: FileLock }).fileLock;
+    // FileLock.acquire() is the supported held-owner seam; CodeGraph.open()
+    // deliberately does not retain an operation lease after an operation ends.
+    await fileLock.acquire();
+    try {
+      await expect(cg.closeAndWait()).rejects.toThrow(/native unlock failed.*exit 4/);
+      expect(connection.isOpen()).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+      else process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = previous;
+    }
+    const recovered = await hold();
+    await recovered.release();
+  }, 30_000);
+
+  it('closeAndWait preserves a release failure when database close also fails', async () => {
+    const { CodeGraph } = await import('../src/index');
+    const previous = process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+    process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = '4';
+    const cg = await CodeGraph.open(projectRoot);
+    const connection = (cg as unknown as { db: InstanceType<typeof DatabaseConnection> }).db;
+    const fileLock = (cg as unknown as { fileLock: FileLock }).fileLock;
+    const closeDatabase = vi.spyOn(connection, 'close').mockImplementation(() => {
+      throw new Error('injected database close failure');
+    });
+    await fileLock.acquire();
+    try {
+      await expect(cg.closeAndWait()).rejects.toThrow(/native unlock failed.*exit 4/);
+      expect(closeDatabase).toHaveBeenCalledOnce();
+    } finally {
+      closeDatabase.mockRestore();
+      cg.close();
+      if (previous === undefined) delete process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE;
+      else process.env.ZCG_TEST_INDEX_LEASE_EXIT_CODE = previous;
+    }
+    const recovered = await hold();
+    await recovered.release();
+  }, 30_000);
+
+  it('propagates lease helper process errors during release', async () => {
+    const originalSpawn = NativeIndexWriteLease.spawnForTest;
+    NativeIndexWriteLease.spawnForTest = (() => {
+      const { EventEmitter } = require('node:events') as typeof import('node:events');
+      const child = new EventEmitter() as unknown as import('node:child_process').ChildProcess;
+      Object.assign(child, {
+        pid: 12345,
+        stdin: { end() {} },
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() { queueMicrotask(() => child.emit('close', null, 'SIGTERM')); },
+      });
+      (child.stdout as unknown as EventEmitter).setEncoding = () => child.stdout;
+      (child.stderr as unknown as EventEmitter).setEncoding = () => child.stderr;
+      queueMicrotask(() => {
+        child.stdout!.emit('data', 'acquired\n');
+        child.emit('error', new Error('fixture child error'));
+        child.emit('close', null, 'SIGTERM');
+      });
+      return child;
+    }) as typeof NativeIndexWriteLease.spawnForTest;
+    try {
+      const lock = new FileLock(rendezvous);
+      await expect(lock.withLock(() => undefined)).rejects.toThrow(/failed during release.*fixture child error/);
+    } finally {
+      NativeIndexWriteLease.spawnForTest = originalSpawn;
+    }
   }, 30_000);
 
   it('normal release leaves the stable rendezvous file and allows repeated acquire', async () => {

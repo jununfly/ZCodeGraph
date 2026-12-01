@@ -68,6 +68,10 @@ pub struct SupervisedChild {
 }
 
 impl SupervisedChild {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     fn terminate_descendants(&mut self) {
         #[cfg(unix)]
         unsafe {

@@ -39,6 +39,7 @@ import { getGlyphs } from '../ui/glyphs';
 import { IndexEngine, resolveIndexEngine } from '../indexing/engine-selection';
 import { getRustReadinessDiagnostics, runRustIndexer } from '../indexing/rust-indexer';
 import { diagnoseIndexWriteLease, readIndexWriteLeaseDiagnostics, repairIndexWriteLeaseMetadata } from '../indexing/index-write-lease';
+import { FileLock } from '../indexing/file-lock';
 import {
   buildRustHybridMetadataFromPlan,
   mergeMissingFallbackDiagnostics,
@@ -312,12 +313,12 @@ async function offerBootstrapWatchFallback(
  *     and block until the queue is empty (CI 收口). In this mode a missing
  *     fastembed is a hard failure — there's no "next process" to retry in.
  */
-async function runEmbeddingFlags(
+async function prepareEmbeddingFlags(
   projectPath: string,
   withEmbeddings: boolean,
   waitEmbeddings: boolean,
-): Promise<void> {
-  if (!withEmbeddings) return;
+): Promise<'ready' | 'skipped'> {
+  if (!withEmbeddings) return 'skipped';
   const embeddingHardFailure = (message: string): void => {
     if (waitEmbeddings) throw new Error(message);
     process.stderr.write(`[CodeGraph] ${message}\n`);
@@ -326,7 +327,7 @@ async function runEmbeddingFlags(
     embeddingHardFailure(
       '--with-embeddings requires ZCG_ENABLE_EMBEDDING=1; skipping embedding enqueue.',
     );
-    return;
+    return 'skipped';
   }
   // ADR-0010 (1-4-32): guided fix — when the optional embedding deps are
   // missing, tell the user exactly how to install them instead of letting
@@ -339,7 +340,7 @@ async function runEmbeddingFlags(
         '  zcodegraph embedding install\n' +
         'then re-run with --with-embeddings.',
     );
-    return;
+    return 'skipped';
   }
   if (!embStatus.vec0.ok) {
     embeddingHardFailure(
@@ -347,21 +348,57 @@ async function runEmbeddingFlags(
         '  zcodegraph embedding install\n' +
         'then re-run with --with-embeddings.',
     );
-    return;
+    return 'skipped';
   }
+  return 'ready';
+}
+
+type EmbeddingPipeline = {
+  enqueueEmbeddings(): Promise<number>;
+  drainEmbeddings(permanentFailureOnModelMissing?: boolean): Promise<{ processed: number; failed: number }>;
+  destroy(): void;
+};
+
+type EnqueuedEmbeddingPipeline = {
+  pipeline: EmbeddingPipeline;
+  enqueued: number;
+};
+
+async function enqueueEmbeddingsForIndex(
+  projectPath: string,
+  withEmbeddings: boolean,
+  waitEmbeddings: boolean,
+): Promise<EnqueuedEmbeddingPipeline | undefined> {
+  const prepared = await prepareEmbeddingFlags(projectPath, withEmbeddings, waitEmbeddings);
+  if (prepared !== 'ready') return undefined;
   const { default: CodeGraph } = await loadCodeGraph();
   const cg = await CodeGraph.open(projectPath);
   try {
-    const r = await cg.runEmbeddingPipeline({
-      wait: waitEmbeddings,
-      permanentFailureOnModelMissing: waitEmbeddings,
-    });
-    const processedPart = r.processed !== undefined ? ` processed=${r.processed} failed=${r.failed ?? 0}` : '';
+    const enqueued = await cg.enqueueEmbeddings();
+    return { pipeline: cg, enqueued };
+  } catch (error) {
+    cg.destroy();
+    throw error;
+  }
+}
+
+async function drainEmbeddingsAfterIndex(
+  enqueuedPipeline: EnqueuedEmbeddingPipeline | undefined,
+  waitEmbeddings: boolean,
+): Promise<void> {
+  if (!enqueuedPipeline) return;
+  const { pipeline, enqueued } = enqueuedPipeline;
+  try {
+    if (!waitEmbeddings) {
+      process.stderr.write(`[CodeGraph] embedding pipeline: enqueued=${enqueued}\n`);
+      return;
+    }
+    const r = await pipeline.drainEmbeddings(true);
     process.stderr.write(
-      `[CodeGraph] embedding pipeline: enqueued=${r.enqueued}${processedPart}\n`,
+      `[CodeGraph] embedding pipeline: enqueued=${enqueued} processed=${r.processed} failed=${r.failed}\n`,
     );
   } finally {
-    cg.destroy();
+    pipeline.destroy();
   }
 }
 
@@ -1165,22 +1202,41 @@ program
       const bootstrapped = await ensureProjectStore(projectPath);
 
       if (options.quiet) {
-        // Quiet mode: no UI, just run
-        const result = await runSelectedIndex(projectPath, engine, {
-          force: options.force,
-          verbose: options.verbose,
-          graphWorkProfile,
-          sqliteWriteMode,
-          profile: indexProfile,
-          profileOut: options.profileOut,
-        });
-        recordRustHybridRun(projectPath, engine, 'index', commandStartedAt, result);
-        if (bootstrapped) {
-          await offerBootstrapWatchFallback(projectPath, { quiet: true });
-        }
-        if (!result.success) process.exit(1);
-        if (options.withEmbeddings) {
-          await runEmbeddingFlags(projectPath, options.withEmbeddings, options.waitEmbeddings ?? false);
+        // Quiet mode: no UI, just run. Enqueue belongs to the same index
+        // operation; --wait-embeddings drains only after this lease releases.
+        let embeddingPipeline: EnqueuedEmbeddingPipeline | undefined;
+        try {
+          const operation = await new FileLock(
+            path.join(projectPath, '.zcodegraph', 'zcodegraph.lock'),
+          ).withLock(async () => {
+            const result = await runSelectedIndex(projectPath, engine, {
+              force: options.force,
+              verbose: options.verbose,
+              graphWorkProfile,
+              sqliteWriteMode,
+              profile: indexProfile,
+              profileOut: options.profileOut,
+            });
+            if (!result.success) return { result, embeddingPipeline: undefined };
+            const prepared = await enqueueEmbeddingsForIndex(
+              projectPath,
+              options.withEmbeddings ?? false,
+              options.waitEmbeddings ?? false,
+            );
+            // Own cleanup before release: if release fails, the destructuring
+            // assignment after withLock() is never reached.
+            embeddingPipeline = prepared;
+            return { result, embeddingPipeline: prepared };
+          });
+          const { result } = operation;
+          embeddingPipeline = operation.embeddingPipeline;
+          recordRustHybridRun(projectPath, engine, 'index', commandStartedAt, result);
+          if (bootstrapped) {
+            await offerBootstrapWatchFallback(projectPath, { quiet: true });
+          }
+          if (!result.success) process.exitCode = 1;
+        } finally {
+          await drainEmbeddingsAfterIndex(embeddingPipeline, options.waitEmbeddings ?? false);
         }
         return;
       }
@@ -1191,56 +1247,71 @@ program
       }
       clack.intro('Indexing project');
 
-      let result: IndexResult;
+      let result: IndexResult | undefined;
+      let embeddingPipeline: EnqueuedEmbeddingPipeline | undefined;
+      try {
+        const operation = await new FileLock(
+          path.join(projectPath, '.zcodegraph', 'zcodegraph.lock'),
+        ).withLock(async () => {
+          let operationResult: IndexResult;
+          if (engine === 'rust' || engine === 'rust-hybrid') {
+            if (options.force) {
+              clack.log.info('Rust engine selected; force re-index requested');
+            }
+            operationResult = await runSelectedIndex(projectPath, engine, {
+              force: options.force,
+              verbose: options.verbose,
+              graphWorkProfile,
+              sqliteWriteMode,
+              profile: indexProfile,
+              profileOut: options.profileOut,
+            }, options.verbose ? createVerboseProgress() : undefined);
+          } else {
+            if (options.force) {
+              clack.log.info('Cleared existing index');
+            }
+            if (options.verbose) {
+              operationResult = await runSelectedIndex(projectPath, engine, {
+                force: options.force,
+                verbose: true,
+              }, createVerboseProgress());
+            } else {
+              process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+              const progress = createShimmerProgress();
+              operationResult = await runSelectedIndex(projectPath, engine, { force: options.force }, progress.onProgress);
+              await progress.stop();
+            }
+          }
 
-      if (engine === 'rust' || engine === 'rust-hybrid') {
-        if (options.force) {
-          clack.log.info('Rust engine selected; force re-index requested');
+          printIndexResult(clack, operationResult, projectPath);
+          recordRustHybridRun(projectPath, engine, 'index', commandStartedAt, operationResult);
+          if (engine === 'rust-hybrid') {
+            printRustHybridDoctorHint(clack, operationResult);
+          }
+
+          if (!operationResult.success) return operationResult;
+
+          if (bootstrapped) {
+            await offerBootstrapWatchFallback(projectPath, { clack });
+          }
+
+          embeddingPipeline = await enqueueEmbeddingsForIndex(
+            projectPath,
+            options.withEmbeddings ?? false,
+            options.waitEmbeddings ?? false,
+          );
+          return operationResult;
+        });
+        result = operation;
+        if (!result.success) {
+          process.exitCode = 1;
+          return;
         }
-        result = await runSelectedIndex(projectPath, engine, {
-          force: options.force,
-          verbose: options.verbose,
-          graphWorkProfile,
-          sqliteWriteMode,
-          profile: indexProfile,
-          profileOut: options.profileOut,
-        }, options.verbose ? createVerboseProgress() : undefined);
-      } else {
-        if (options.force) {
-          clack.log.info('Cleared existing index');
-        }
-        if (options.verbose) {
-          result = await runSelectedIndex(projectPath, engine, {
-            force: options.force,
-            verbose: true,
-          }, createVerboseProgress());
-        } else {
-          process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-          const progress = createShimmerProgress();
-          result = await runSelectedIndex(projectPath, engine, { force: options.force }, progress.onProgress);
-          await progress.stop();
-        }
+        clack.outro('Done');
+      } finally {
+        // This also covers a release failure after enqueue but before drain.
+        await drainEmbeddingsAfterIndex(embeddingPipeline, options.waitEmbeddings ?? false);
       }
-
-      printIndexResult(clack, result, projectPath);
-      recordRustHybridRun(projectPath, engine, 'index', commandStartedAt, result);
-      if (engine === 'rust-hybrid') {
-        printRustHybridDoctorHint(clack, result);
-      }
-
-      if (!result.success) {
-        process.exit(1);
-      }
-
-      if (bootstrapped) {
-        await offerBootstrapWatchFallback(projectPath, { clack });
-      }
-
-      if (options.withEmbeddings) {
-        await runEmbeddingFlags(projectPath, options.withEmbeddings, options.waitEmbeddings ?? false);
-      }
-
-      clack.outro('Done');
     } catch (err) {
       recordRustHybridFailure(projectPath, selectedEngine, 'index', commandStartedAt, err);
       error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);

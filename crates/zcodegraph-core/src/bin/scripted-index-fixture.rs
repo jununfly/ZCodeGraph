@@ -97,12 +97,24 @@ fn supervise_writer(script: &Path, args: &[String]) {
         eprintln!("scripted-index-fixture requires supervised-index index");
         process::exit(2);
     }
+    if args
+        .iter()
+        .any(|arg| arg == "--index-write-lease-externally-held")
+    {
+        let project = project_path(args);
+        if zcodegraph_core::IndexWriteLease::diagnose(&project)
+            != zcodegraph_core::RendezvousState::ActiveWriter
+        {
+            eprintln!("scripted-index-fixture requires an active outer index lease");
+            process::exit(2);
+        }
+    }
     let mut command =
         Command::new(env::var_os("ZCG_TEST_NODE_BINARY").unwrap_or_else(|| "node".into()));
-    command.arg(script).args(
-        args.iter()
-            .filter(|arg| arg.as_str() != "--replacement-gate-externally-held"),
-    );
+    command.arg(script).args(args.iter().filter(|arg| {
+        arg.as_str() != "--replacement-gate-externally-held"
+            && arg.as_str() != "--index-write-lease-externally-held"
+    }));
     command.stdin(Stdio::null());
     let mut child = spawn_supervised(&mut command).unwrap_or_else(|error| {
         eprintln!("scripted-index-fixture supervision unavailable: {error}");
@@ -110,10 +122,11 @@ fn supervise_writer(script: &Path, args: &[String]) {
     });
     match wait_for_supervision(&mut child) {
         Ok(status) if status.success() => {
-            let request = IndexRequest::from_index_args(args.to_vec(), true).unwrap_or_else(|error| {
-                eprintln!("scripted-index-fixture invalid index request: {error}");
-                process::exit(2);
-            });
+            let request =
+                IndexRequest::from_index_args(args.to_vec(), true).unwrap_or_else(|error| {
+                    eprintln!("scripted-index-fixture invalid index request: {error}");
+                    process::exit(2);
+                });
             write_scripted_index_lifecycle(Path::new(&request.index_path), &request)
                 .unwrap_or_else(|error| {
                     eprintln!("scripted-index-fixture lifecycle write failed: {error}");

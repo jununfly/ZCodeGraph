@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   acquireIndexWriteLease,
   IndexWriteLeaseBusyError,
@@ -22,6 +23,19 @@ import {
  * compatibility, but the lease is always acquired on the owning project root
  * derived from it (`<projectRoot>/.zcodegraph/zcodegraph.lock`).
  */
+/**
+ * Only the outer FileLock owns the native handle. AsyncLocalStorage carries
+ * that ownership through composed CodeGraph instances; a borrower's release
+ * must never end the outer operation. Contexts from different projects are
+ * copied, never shared, so an operation for project A cannot lock project B.
+ */
+const operationStorage = new AsyncLocalStorage<ReadonlyMap<string, NativeIndexWriteLease>>();
+
+/** True only for a lease held by an outer FileLock in this async operation. */
+export function hasIndexWriteLeaseForProject(projectRoot: string): boolean {
+  return operationStorage.getStore()?.has(path.resolve(projectRoot)) ?? false;
+}
+
 export class FileLock {
   private lease: NativeIndexWriteLease | null = null;
   private readonly projectRoot: string;
@@ -39,11 +53,17 @@ export class FileLock {
    * any write (ADR-0011 §3).
    */
   async acquire(): Promise<void> {
+    if (operationStorage.getStore()?.has(path.resolve(this.projectRoot))) return;
+    if (this.lease) return;
+    await this.acquireOwnedLease();
+  }
+
+  private async acquireOwnedLease(): Promise<void> {
     try {
       this.lease = await acquireIndexWriteLease(this.projectRoot);
     } catch (error) {
       if (error instanceof IndexWriteLeaseBusyError) {
-        throw new Error(
+        throw new IndexWriteLeaseBusyError(
           `CodeGraph database is locked by another process. ` +
             `If this is stale, run 'codegraph unlock' or inspect ${this.lockPath}`,
         );
@@ -67,12 +87,34 @@ export class FileLock {
    * Execute a function while holding the lease. Accepts a sync or async fn.
    */
   async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
-    await this.acquire();
+    const projectRoot = path.resolve(this.projectRoot);
+    const inherited = operationStorage.getStore()?.get(projectRoot);
+    // Only a FileLock which already holds the lease can establish an operation
+    // scope. Borrowers have no local lease, while a nested owner sees its own
+    // lease in ALS and must not release it before the outer scope completes.
+    if (inherited) return fn();
+
+    if (!this.lease) await this.acquireOwnedLease();
+    const lease = this.lease;
+    if (!lease) throw new Error('Index write lease acquisition returned no lease.');
+    const leases = new Map(operationStorage.getStore());
+    leases.set(projectRoot, lease);
+    let result: T;
+    let operationError: unknown;
+    let failed = false;
     try {
-      return await fn();
-    } finally {
-      await this.release();
+      result = await operationStorage.run(leases, fn);
+    } catch (error) {
+      operationError = error;
+      failed = true;
     }
+    try {
+      await this.release();
+    } catch (error) {
+      if (!failed) throw error;
+    }
+    if (failed) throw operationError;
+    return result!;
   }
 
   /**

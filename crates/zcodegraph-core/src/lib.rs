@@ -463,6 +463,42 @@ pub fn run_index_with_borrowed_gate(request: &IndexRequest) -> IndexResult {
     run_index_with(request, write_minimal_index_with_borrowed_gate)
 }
 
+/// Only the supervised production composite may use this entry point. The
+/// parent operation owns the index lease; this writer owns no lock handle.
+pub fn run_index_with_borrowed_gate_and_index_lease(request: &IndexRequest) -> IndexResult {
+    run_index_with(request, |request| {
+        let project = Path::new(&request.project_path);
+        if IndexWriteLease::diagnose(project) != RendezvousState::ActiveWriter {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "an externally held index-write lease requires an active outer OS writer",
+            )
+            .into());
+        }
+        // A successful shared acquisition proves that no exclusive replacement
+        // gate was observed. Do not retain it: a borrowed writer must not
+        // substitute its own worker lease for the outer operation's gate.
+        // WouldBlock is the only successful precondition observation; Adapter
+        // and path failures retain their original error and fail closed.
+        match acquire_worker_lease(project, 0) {
+            Ok(worker_lease) => {
+                drop(worker_lease);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "borrowed index writing requires an externally held replacement gate",
+                )
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        // This is only a momentary precondition observation, not a capability.
+        // The outer operation must keep its exclusive gate held until this
+        // writer has finished; the probe itself cannot establish that lifetime.
+        write_minimal_index_with_borrowed_gate_and_index_lease(request)
+    })
+}
+
 fn run_index_with(
     request: &IndexRequest,
     write: fn(&IndexRequest) -> Result<WriteCounts, Box<dyn std::error::Error>>,
@@ -1399,17 +1435,23 @@ pub fn write_minimal_index(
 pub fn write_minimal_index_with_borrowed_gate(
     request: &IndexRequest,
 ) -> Result<WriteCounts, Box<dyn std::error::Error>> {
+    // Standalone/native-owned operations still acquire their own lease.
+    let _lock = IndexWriteLease::acquire(&Path::new(&request.project_path))?;
+    write_minimal_index_with_borrowed_gate_and_index_lease(request)
+}
+
+fn write_minimal_index_with_borrowed_gate_and_index_lease(
+    request: &IndexRequest,
+) -> Result<WriteCounts, Box<dyn std::error::Error>> {
     // The exclusive turnstile/lease covers every destructive step,
     // including temporary-path preparation and active-index promotion.
     // Queue idleness alone cannot prove that old DB/vec0 handles are closed.
     let write_paths = SqliteIndexWritePaths::new(Path::new(&request.index_path));
     write_paths.ensure_parent_dir()?;
 
-    // ADR-0011 §1/§3: an OS-backed exclusive lease on the stable
-    // `.zcodegraph/zcodegraph.lock` rendezvous file. The lease covers the
-    // complete index-write operation and the file is never deleted on release
-    // or after a crash; recovery is OS handle cleanup.
-    let _lock = IndexWriteLease::acquire(&Path::new(&request.project_path))?;
+    // The owner (this function's standalone caller, or the outer supervised
+    // TypeScript operation) has acquired the OS-backed lease before staging.
+    // Borrowed writers never acquire, unlock, or delete the parent's lease.
     sleep_after_lock_for_tests();
 
     write_paths.prepare_temp_path()?;
@@ -11309,10 +11351,10 @@ fn java_declared_type(
     // shadowing (demo/String.java vs java.lang.String) is deferred to Task
     // #3 resolver — v1 envelope is AST-only and cannot see other files.
     if declared_types.contains(erased) {
-        return Some(
-            package_name
-                .map_or_else(|| erased.to_string(), |package| format!("{package}.{erased}")),
-        );
+        return Some(package_name.map_or_else(
+            || erased.to_string(),
+            |package| format!("{package}.{erased}"),
+        ));
     }
     if matches!(erased, "String" | "Integer") {
         return Some(format!("java.lang.{erased}"));
@@ -11476,10 +11518,7 @@ fn java_guard_annotation_receiver(
     if fact.get("complete").and_then(serde_json::Value::as_bool) != Some(true) {
         return fact;
     }
-    let Some(declared) = fact
-        .get("declaredType")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(declared) = fact.get("declaredType").and_then(serde_json::Value::as_str) else {
         return fact;
     };
     let simple = declared.rsplit('.').next().unwrap_or(declared);
@@ -18360,6 +18399,8 @@ mod tests {
                 sqlite_write_mode,
                 parse_walker_diagnostics: false,
                 java_finalization: None,
+                #[cfg(feature = "test-fault-injection")]
+                test_post_commit_fts_rebuild_failure: false,
             }
         }
 
@@ -18383,6 +18424,41 @@ mod tests {
     use test_support::{
         cleanup_temp_dir, db_path, index_request, sqlite_count, sqlite_string, temp_dir, write_file,
     };
+
+    #[test]
+    fn borrowed_index_library_entry_requires_both_external_os_leases() {
+        let dir = temp_dir("borrowed-index-library-entry");
+        fs::create_dir(dir.join(".zcodegraph")).unwrap();
+        write_file(
+            &dir,
+            "sample.ts",
+            "export function sample(): number { return 1; }\n",
+        );
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
+
+        let without_lease = run_index_with_borrowed_gate_and_index_lease(&request);
+        assert!(!without_lease.success);
+        assert!(without_lease.errors[0]
+            .message
+            .contains("requires an active outer OS writer"));
+        assert!(!db_path(&dir).exists());
+
+        let outer_lease = IndexWriteLease::acquire(&dir).unwrap();
+        let without_gate = run_index_with_borrowed_gate_and_index_lease(&request);
+        assert!(!without_gate.success, "{:?}", without_gate.errors);
+        assert!(without_gate.errors[0]
+            .message
+            .contains("requires an externally held replacement gate"));
+        assert!(!db_path(&dir).exists());
+
+        let replacement_gate = acquire_replacement_gate(&dir, 0).unwrap();
+        let with_both = run_index_with_borrowed_gate_and_index_lease(&request);
+        assert!(with_both.success, "{:?}", with_both.errors);
+        drop(replacement_gate);
+        outer_lease.release().unwrap();
+        assert!(db_path(&dir).is_file());
+        cleanup_temp_dir(dir);
+    }
 
     #[test]
     fn graph_work_profile_parse_rejects_unknown_profiles() {
@@ -20612,21 +20688,7 @@ mod tests {
         fs::write(src.join("cmd.rs"), "pub fn run() {}\n").unwrap();
         fs::write(src.join("nested").join("mod.rs"), "pub fn run() {}\n").unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -20683,21 +20745,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -20754,21 +20802,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -20849,15 +20883,8 @@ mod tests {
 
         let index_path = dir.join(".zcodegraph").join("index.db");
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -20908,15 +20935,8 @@ mod tests {
 
         let index_path = dir.join(".zcodegraph").join("index.db");
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -20969,15 +20989,8 @@ mod tests {
 
         let index_path = dir.join(".zcodegraph").join("index.db");
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -21053,15 +21066,8 @@ mod tests {
 
         let index_path = dir.join(".zcodegraph").join("index.db");
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -21174,15 +21180,8 @@ mod tests {
 
         let index_path = dir.join(".zcodegraph").join("index.db");
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -21312,21 +21311,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -21471,21 +21456,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -21575,21 +21546,7 @@ mod tests {
         fs::write(dir.join("crates/core/src/bin/tool.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -21719,21 +21676,7 @@ mod tests {
         fs::write(dir.join("crates/app/src/bin/tool.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -21857,21 +21800,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -21984,21 +21913,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22103,21 +22018,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22202,21 +22103,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -22296,21 +22183,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -22484,21 +22357,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22592,21 +22451,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22673,21 +22518,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22739,21 +22570,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22803,21 +22620,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -22942,21 +22745,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -23085,21 +22874,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -23641,21 +23416,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -23804,21 +23565,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -24856,21 +24603,7 @@ mod tests {
             fs::write(dir.join(format!("f{}.ts", file_index)), source).unwrap();
         }
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -25047,19 +24780,8 @@ mod tests {
         .unwrap();
 
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
             parse_walker_diagnostics: true,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
 
         let result = run_index(&request);
@@ -25110,21 +24832,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25155,21 +24863,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25216,21 +24910,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25312,21 +24992,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25399,21 +25065,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25447,21 +25099,7 @@ mod tests {
         }
         fs::write(dir.join("index.ts"), source).unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -25511,19 +25149,8 @@ mod tests {
         .unwrap();
 
         let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
             graph_work_profile: GraphWorkProfile::MatchedTsJs,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::Disk)
         };
 
         let result = run_index(&request);
@@ -25601,21 +25228,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -25804,21 +25417,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -25904,21 +25503,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -25991,21 +25576,7 @@ mod tests {
         fs::write(dir.join("middle.ts"), "export { foo } from './leaf';\n").unwrap();
         fs::write(dir.join("barrel.ts"), "export { foo } from './middle';\n").unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26110,21 +25681,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26200,21 +25757,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26298,21 +25841,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26365,21 +25894,7 @@ mod tests {
         fs::write(dir.join("source.ts"), "export const value = 1;\n").unwrap();
         fs::write(dir.join("barrel.ts"), "export * as NS from './source';\n").unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26509,21 +26024,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26599,21 +26100,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26722,21 +26209,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26812,21 +26285,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26898,21 +26357,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -26994,21 +26439,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27074,21 +26505,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27134,21 +26551,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27230,21 +26633,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27308,21 +26697,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27395,21 +26770,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27473,21 +26834,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27531,21 +26878,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27610,21 +26943,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27686,21 +27005,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27759,21 +27064,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27824,21 +27115,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -27917,21 +27194,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28005,21 +27268,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28117,21 +27366,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28217,21 +27452,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28346,21 +27567,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28464,21 +27671,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28556,21 +27749,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28661,21 +27840,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28780,21 +27945,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -28882,21 +28033,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -29006,21 +28143,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -29167,21 +28290,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -29230,21 +28339,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
         assert!(result.success, "{:?}", result.errors);
@@ -29290,21 +28385,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 
@@ -29363,15 +28444,8 @@ mod tests {
         let index_path = dir.join(".zcodegraph").join("zcodegraph.db");
 
         let initial_request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
             index_path: index_path.to_string_lossy().to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
+            ..index_request(&dir, SqliteWriteMode::FinalFlush)
         };
 
         let initial = run_index(&initial_request);
@@ -29460,21 +28534,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::FinalFlush,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::FinalFlush);
 
         let result = run_index(&request);
 
@@ -29511,21 +28571,7 @@ mod tests {
         )
         .unwrap();
 
-        let request = IndexRequest {
-            engine: "rust".to_string(),
-            project_path: dir.to_string_lossy().to_string(),
-            index_path: dir
-                .join(".zcodegraph")
-                .join("zcodegraph.db")
-                .to_string_lossy()
-                .to_string(),
-            force: true,
-            verbose: false,
-            graph_work_profile: GraphWorkProfile::Full,
-            sqlite_write_mode: SqliteWriteMode::Disk,
-            parse_walker_diagnostics: false,
-            java_finalization: None,
-        };
+        let request = index_request(&dir, SqliteWriteMode::Disk);
 
         let result = run_index(&request);
 

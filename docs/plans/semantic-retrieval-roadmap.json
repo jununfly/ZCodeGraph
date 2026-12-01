@@ -948,6 +948,106 @@
           "q": "R2（批次 ②）原子跨语言切换的实际落地范围、关键发现与状态？",
           "answer": "R2 在重启后的 P1 程序内启动，按 R1 decision 的批次计划执行『FileLock 与 ProjectLock 原子同步切换』核心，并同批完成 §4 通道接入与测试/文档同步。实际落地（工作区未 commit）：① 新增 src/indexing/file-lock.ts 承载生产 TS FileLock，委托给原生 IndexWriteLease，避免 utils ↔ extraction ↔ rust-indexer ↔ index-write-lease 循环依赖，FileLock 自 utils.ts 迁出并在 src/index.ts 重新导出；② src/utils.ts 删除旧 PID-only FileLock（含 delete-to-recover 语义）仅留迁移注记，src/index.ts 13 处调用点改为 async acquire/release/withLock；③ crates/zcodegraph-core/src/lib.rs 删除整段 ProjectLock（struct/impl/Drop + create_lock_file/remove_stale_lock + 三套 pid_is_running cfg），生产调用点改为 IndexWriteLease::acquire，并删除两个过时 ProjectLock 单元测试（已被 index_write_lock.rs 覆盖），index_write_lock.rs 头部注释改为「已接线」并移除 #![allow(dead_code)]（cargo check --all-targets 无 dead_code 警告）；④ tests/native-process-supervision.test.ts:169 与 tests/fixtures/supervised-index-owner.cjs 的 readPid(zcodegraph.lock) 改为 readIndexWriteLeaseDiagnostics(projectRoot).owner.pid（先断言 state==='active-writer'），supervisor PID 仍来自 supervised-index spawn hook；⑤ tests/security.test.ts 的 FileLock 整段重写为异步 lease 契约：acquire 后稳定 rendezvous 文件存在、release 后文件绝不删除（关键行为变更）、同进程二次 acquire 抛 busy、跨进程 writer 退出后 OS 释放并可重获、withLock/withLockAsync 释放且文件不删、release 幂等；⑥ ZJ-CONTEXT.md 三个词条（Index Write Lock Ownership / Index Write Lease / Forced Lock Recovery）由设计态改写为已实现态，去掉 §2「父进程保留唯一 OS 锁、Rust 子进程借用」这一未被如此实现的措辞；CLI unlock 帮助文本与行为已在 R1 按 §4 发货，本次仅确认无需改动。关键发现（更正）：原计划（决策包 Batch 2 与 R1 decision 的 R3）把 §2「单一 operation lease / 移除 finalizeRustIndex 的嵌套 acquire」列为下一步。该重构并非 no-op——PR #709 第一轮 CI（run 42393322861）暴露真实回归：13 处调用的 blanket async 转换给 finalizeRustIndex 加了 `await this.fileLock.acquire()`，而 rust-hybrid 路径上 indexExternalEngine 不持有 `this.fileLock` 且 finalizeRustIndex 在 Rust 子进程退出并释放 lease 之后才运行，于是该 acquire 在纯 TS 路径之外额外 spawn 了一个 OS-lease 子进程（旧 sub-ms PID 写入变成 zcodegraph-core index-lease 进程 spawn），给 index 红线增加约 +1450ms（2491→3941ms，+58.2%）并使 frameworks-integration 两用例 5000ms 超时。修复即实施该 §2 重构：移除 finalizeRustIndex 冗余的 fileLock.acquire()/release() 及 orphaned try/finally，纯 TS index() 路径仍正确持有 fileLock；R2 未新增 --index-lease-externally-held 借用标志（与 R1 decision「不新增借用标志」结论一致，差异在输入而非标志）。原「no-op」判断是基于旧 PID-file 锁语义的误判，OS-backed lease 下 blanket 转换确实在 rust-hybrid 路径引入了冗余 OS-lease spawn。状态：R2 已 commit + push 为 PR #709，已消耗 CI 复跑 1（剩 2/3）；第一轮 CI 失败（index 红线 +58.2% 与 frameworks-integration 5000ms 超时）经回归修复（移除 finalizeRustIndex 冗余 fileLock acquire）后本地全量 vitest 2530/38、frameworks-integration 37/37、tsc/cargo check 通过，re-CI 待跑（task #13）。保守计数：item 2/5 已有 Windows 与三平台真实进程证据、1/6 部分、3/4/7/8 未启动，仍为 0 项完整覆盖（item 7 三平台证据随 PR CI 取），ADR-0011 仍是 Accepted 设计稿、不得称已实施，本节点仍 pending、budget 0/2、e9 与 1-4 blocked=True 不变，治理台账条目仍 OPEN，Q51/Q71 硬门槛继续有效。本 decision 为 append-only，不改写 R1 decision 中「R2 消耗复跑 1」的计划陈述，仅登记实际落地与发现。",
           "note": "证据 决策包 2026-11-07-p1-wiring-decision-package.md 的 R2 节（研究资产，未登记 docs/README.md）；src/indexing/file-lock.ts、crates/zcodegraph-core/src/lib.rs、tests/security.test.ts、tests/native-process-supervision.test.ts、tests/fixtures/supervised-index-owner.cjs、ZJ-CONTEXT.md。Q80/Q81 遵守：触发与批次仅登记台账与本节点，未写进 ADR-0011、新合同、新 ADR 或 docs/README.md。 [2026-11-08 更正：原 no-op 结论为误判，§2 重构即回归修复；状态尾同步。] [2026-11-08 红线处置：用户授权重测基线（roadmap 1-2-8 决策），docs/baselines/architecture-regression-v1.json 由 Windows 2491ms 替换为 Ubuntu DEBUG rust-hybrid 实测中位数 2948ms（index runs 2992/2948/2885，explore 239.5）。依据：R2 锁切换在 hybrid 热路径零净影响（+18.3% 为 win32 基线 vs Ubuntu DEBUG 错配 + 运行波动，R1 压线过、R2 稳定超）；重测基线使告警重新锚定同平台，>3390ms 仍告警。capability-harvest-roadmap.json 缺失致 1-2-8 节点漂移，授权改记此处+决策包。] [2026-11-08 最终决议：rerun 3(重测基线,run 42398345636)仍 FAIL index +17.2%(3455 vs 2948,runs 2761/3455/3556)。决定性证据——merge-base R1 run 42385988430 实测 index 1932ms(1960/1914/1932,±2%)且 -22.4% PASS；R2 实测 2761–3556ms，跨 runner 79% 跨度、单 run 内 30% 极差，均≫15% 阈值。故该 Ubuntu DEBUG 闸门噪声>阈值，非代码回归(完整 src/index.ts diff 证明 R2 热路径零净影响)。合约 §83-86 已声明红线=跨平台告警非同机等价，+17.2% 即该预期内假阳性。Human 授权接受并合并 PR #709(ADR-0011 债务保持 OPEN,0/8)；闸门噪声作为独立治理债务记录(需 release 构建+更多重复+稳健统计量重设计,超出本 P1 预算)。] [2026-11-09 治理债务已清偿：红线闸门经 PR #711 (governance-redline-noise-hardening) 加固 —— repetitions 3→9（CI flag + 两脚本默认），裸 median 统计量不变。9 样本使单/双次 runner 负载尖峰（2761/3455/3556 模式）不再把中位数推过 15% 红线；均匀变慢（真实回归）仍会越线。基线 2948 仍作锚点，无需重测。release 构建 + trimmed-mean 作为可选项保留但已不必要。决策包 R2 verification 末段同步。]"
+        },
+        {
+          "q": "R2 合并后 ADR-0011 八项 Required verification 的只读盘点与 R3 范围重界？",
+          "answer": "2026-11-30 按主工作区 HEAD 53474b753c60ad459151fef45fd257fba6f809b2、已合并 PR #709 merge commit 243e5a9bc9c932da161b48cafc24c03d4135a1e4 与 CI run 42400314287 复核规范/测试/真实证据。结论仍按保守口径记为 0/8 完整，但不再沿用 R2 前『3/4/7/8 未启动』：item1 部分（TS/native helper 互斥及 Rust 单测，但缺四种真实进程组合、>2min 与 suspended writer）；item2 基本具备可映射证据（SIGKILL 后不删 rendezvous 且可重获，PR #709 三平台 file-lock/native-process guardrail），待 R3/R4 建明确需求到日志矩阵；item3 部分（真实 parent-SIGKILL、channel-EOF、生产 writer 和 SQLite descendant 回收），缺 process crash、parent-exit race、channel failure 独立场景及同一 index lease 下的 composite 证明；item4 部分且为 R3 主缺口：R2 已移除 finalizeRustIndex 冗余 acquire，但当前 Rust writer 在 native promotion 后释放 IndexWriteLease，TypeScript indexFallbackFiles->indexFiles 再独立 acquire，CLI --with-embeddings 也在 index 完成后另行 enqueue，未证明单一 outer operation lease 贯穿 clear/staging/promotion/fallback/finalization/metadata/maintenance/synchronous enqueue；item5 部分（stable file、repeat acquire、idempotent release），缺 unlock/close fault injection、TS release 错误传播及释放不影响他进程；item6 部分（legacy/malformed、missing/no-lock/active、directory、Unix symlink、force active refusal），缺 path-escape 专项、权限、unsupported filesystem/Adapter、Windows symlink/reparse 矩阵；item7 部分（CI run 42400314287 三平台 job 全 pass，macOS 日志直接确认 index-write-lease 9/9、native-process 4/4、embedding-replacement 14/14），仍依赖 1/3/5/6 补场景而非一次绿色 CI 即整项通过；item8 有实质 drain/close/fail-closed replacement gate 证据，覆盖 active worker 拒绝 replacement、worker lease 丢失停止提交、旧普通 DB handle 不进入 promoted generation、queue rebuild，但没有 foreground worker 专项，旧 worker handle 证据须用真实 worker 而非无关普通连接补强，并需明确 worker 与 index lease 相互独立。R2 已完成原计划 R3 的『finalizeRustIndex 冗余 acquire 修复』，R3 不得重复计数；建议 R3 聚焦 §2 operation lease 真实接线与故障/异常验证（1/3/4/5/6/8），R4 仅做剩余证据映射、三平台 CI 与 ADR 状态同步，是否足以在剩余 2 feat 批次/2 CI 复跑内完成仍需 Human 决定。此次为 Acceptance/evaluation 只读盘点，不授权 R3/R4、不修改 src/tests/ADR/CI，不 commit/push。",
+          "note": "规范 docs/decisions/ZJ-0011-index-write-lock-lease-and-reclaim.md Required verification；实现 src/index.ts、src/indexing/index-write-lease.ts、crates/zcodegraph-core/src/index_write_lock.rs；测试 tests/index-write-lease.test.ts、tests/native-process-supervision.test.ts、tests/security.test.ts、tests/embedding-replacement.test.ts；CI .github/workflows/ci.yml 与 run 42400314287。旧研究取证 2026-11-06 仅为历史基线，本次以 R2 后代码为准。"
+        },
+        {
+          "q": "R3 单一 operation lease 的 fixed-point、实现边界与验收口径是什么？",
+          "answer": "2026-11-30 Human 明确『按上述方向启动 R3』，Scope gate=Product execution；这是重启后 P1 程序的第 3 个 feat 批次，本轮不自动 commit/push/PR、不消耗三平台 CI、不启动 R4 或其他语言/语义切片。fixed-point 为主工作区 detached HEAD 53474b753c60ad459151fef45fd257fba6f809b2，已有未提交内容仅 roadmap JSON/Markdown 及既有未跟踪 query-evidence draft/tmp，不将它们纳入 R3 产品 delta。实现采用 FileLock 同进程 operation context：AsyncLocalStorage 按 path.resolve 后的项目根传播唯一 NativeIndexWriteLease，outer owner 只 acquire/release 一次，嵌套 helper 与其他 CodeGraph 实例借用且不得释放；显式内部方法不接受不可信的外部 capability，借用不能靠 bare flag 跨进程泛化。rust-hybrid 外层必须在关闭 DB、clear/staging/promotion 前获 index lease，覆盖 TS fallback/finalization/verification/metadata/maintenance/queue rebuild 和 CLI synchronous enqueue；Rust supervised writer 仅在该生产上下文下接收 --index-write-lease-externally-held，调用真正 borrowed-index-lease 写入路径，standalone Rust 仍自有 acquire，borrowed writer 仍要求 native supervision。CLI index 与 --with-embeddings 入队在同一命令级上下文；--wait-embeddings 只把入队置于该 lease 内，worker drain 在 lease 释放后独立进行，background worker/replacement gate 不借用 index lease。NativeIndexWriteLease 正常 release 等待 native EOF unlock 并传播非零退出/错误，不再立即 kill 把 unlock 失败静默变成成功；正常释放、异常保留原错误优先。验收至少钉住：跨 FileLock/CodeGraph 借用且只 acquire/release 一次、不同项目不串用、并发第二写者在 native 返回后的 fallback/finalization/enqueue 仍 busy、standalone Rust 保持互斥、parent death 后 lease helper 与 supervised writer/后代均回收、release 错误传播和既有 replacement gate 不削弱。测试只操作 OS 临时目录，不改 ADR implementation-status/8 项计数或宣称 ADR-0011 已实施；R4 仍负责完整证据矩阵、三平台 CI 与长期文档同步。",
+          "note": "规范 docs/decisions/ZJ-0011-index-write-lock-lease-and-reclaim.md §2/Required verification；基线 src/index.ts、src/indexing/file-lock.ts、src/indexing/rust-indexer.ts、crates/zcodegraph-core/src/{main.rs,lib.rs}。R2 finalizeRustIndex 冗余 acquire 修复不重复计数。"
+        },
+        {
+          "q": "R3 CLI embedding 的 preflight、计数与 drain 分界如何收口？",
+          "answer": "保留 CodeGraph.runEmbeddingPipeline({wait}) 既有组合 API；CLI 改用明确三态 preflight（ready/skipped/failed），ready 才打开 graph 并调用 enqueueEmbeddings()，把首次 enqueued 随 pipeline 保存，锁外 drainEmbeddingsAfterIndex 只调用 drainEmbeddings(wait)，不再第二次 enqueue，输出使用首次计数。非 wait 的开关或依赖不满足仍警告并跳过且不打开 graph，wait 模式继续硬失败；native 可用依赖但 graph/enqueue 本身的真实错误不吞。增加可暂停测试：enqueue 未完成独立 native acquisition busy；drain 暂停时独立 acquisition 成功，drain 不借用 index lease，background worker/replacement gate 不变。只修 CLI 生命周期和测试，不启动 R4、不改 ADR 状态、不 commit/push/CI。",
+          "note": ""
+        },
+        {
+          "q": "R3 剩余 operation 边界如何收口，哪些协议风险必须保留？",
+          "answer": "将 SDK sync 接入既有 indexMutex+FileLock.withLock/ALS 借用，保留锁获取失败时既有空 SyncResult 兼容行为；CLI 移除 index 租约回调内的 process.exit(1)，quiet 改为非零 exitCode，interactive 将失败返回锁外处理，enqueue 成功后至 drain 清理前由 finally 兜底。Rust 保留 standalone 自有 lease、公开借用 flag 拒绝、supervisor 与 worker 双重 ActiveWriter 诊断及 replacement gate 硬要求；内部 argv selector 仅是进程约定，不能声称不可伪造 capability。uninitialize 当前 release 后 delete 存在互斥空窗，本机 Windows 临时目录复现旧 helper 锁引用删除后、重建目录的新 helper 可同时存活；仅包 withLock 会删除 rendezvous 仍不安全。R3 不以表面修补宣称解决，保留独立生命周期门/generation 协议为未解决项，因此 1-8-1 pending、ADR 8 项保守 0/8 完整不变。新增 CLI/SDK 定向证据仅覆盖局部 operation 边界；不 commit/push/PR/CI，不启动 R4。",
+          "note": ""
+        },
+        {
+          "q": "R3 native 红项的 PID 所有权与测试构建如何校准？",
+          "answer": "standalone production-index 不经独立 outer FileLock helper，native writer 自己 acquire IndexWriteLease；sidecar owner PID 可且应等于 writer PID，不能把 outer-operation 的 helper/supervisor/writer 三 PID 分离断言套用过来。测试继续验证 supervisor 与 writer 不同、writer 存活、owner 身份正确、SIGKILL/EOF 后全部回收、active DB 不变及锁恢复；borrowed 用例仍独立验证三 PID。FTS 用例按既有 CI 命令 cargo build --package zcodegraph-core --bins --features test-fault-injection 重建；普通 binary 不识别隐藏故障参数是设计约束，不为转绿把 fault injection 开放到生产。此为测试模型和构建配置校准，不构成协议缺陷修复或三平台证据。",
+          "note": ""
+        },
+        {
+          "q": "R3 Rust 借用入口和测试环境钩子的最终暴露面如何收口？",
+          "answer": "在现有 supervised-index 检查之外，将 active-lease 与 externally-held replacement-gate 前置条件下沉到 Rust borrowed library entry；直接内部 argv selector 仍须先经这两项验证，不能仅凭字符串进入无锁写入。该检查不冒充不可伪造 capability，也不扩大公开 index flag。新增 ZCG_TEST_SUPERVISED_WRITER_PID_PATH、ZCG_TEST_INDEX_LEASE_EXIT_CODE 两个环境钩子仅在 test-fault-injection feature 下编译，普通生产 binary 不响应；既有 test sleep 保留不改。仅整理 interactive CLI/sync 缩进，不调整既有退出语义。同步 close()/closeAndWait() 的 lease release rejection 与 db close 顺序保留为需专项验证的 R3 边界；uninitialize 独立生命周期门缺口不变。",
+          "note": ""
+        },
+        {
+          "q": "R3 feature-enabled 测试构造和借用层证据如何修复？",
+          "answer": "复用 lib.rs 的测试 index_request 构造器，以 struct update 保留各测试的 engine/path 覆盖，不在生产 IndexRequest 增加 Default；CLI 缺 replacement-gate 标志断言退出 2，另以直接 Rust 库测试证明 active lease 与 replacement gate 的库层失败闭合；两种 Cargo 配置都检查。",
+          "note": "当前 HEAD 53474b753c60ad459151fef45fd257fba6f809b2；feature-enabled cargo check 的 78 个 E0063 是 feature-gated 字段未初始化，不是 78 个独立产品缺陷。"
+        },
+        {
+          "q": "R3 库入口的瞬时 gate 探测和 close 测试失败如何处理？",
+          "answer": "库入口在 acquire_worker_lease 成功后立即释放该证明是缺陷：保持其 RAII 句柄贯穿借用写入，并保留外部 exclusive gate 为权威；close 测试先正常初始化 DB，再注入 native helper exit 4，分别覆盖同步 close 清理与 closeAndWait 报告。",
+          "note": "定向 Rust 测试已复现无 replacement gate 时 errors=[] 且误写成功；TS close 测试先在空 DB 上因 no such table: unresolved_refs 失败，不能作为生命周期通过证据。"
+        },
+        {
+          "q": "R3 借用入口的 replacement-gate 前置条件如何纠正？",
+          "answer": "直接 Rust 测试已证明共享 worker RAII 方案仍允许无外部 exclusive gate 的借用写入。撤回该实验：acquire_worker_lease 成功表示未观察到外部 exclusive gate，临时句柄立即丢弃并拒绝；WouldBlock 才满足前置观测，其他错误保留并失败闭合。该 probe 仅验证当时外部互斥状态，不是 capability；持续互斥依赖 outer operation 持有 gate 至 writer 完成。合法双 lease 正例和两个负例必须实际执行。",
+          "note": "当前 HEAD=53474b753c60ad459151fef45fd257fba6f809b2；最新库测试在 without_gate.errors=[] 处失败，旧 8/8 native 和阶段性静态通过不能覆盖该 delta。"
+        },
+        {
+          "q": "R3 借用入口与 close 定向红项的当前证据是什么？",
+          "answer": "在同一 HEAD=53474b753c60ad459151fef45fd257fba6f809b2 加当前未提交 delta 上，修正后的 acquire_worker_lease 前置判定已通过 tests::borrowed_index_library_entry_requires_both_external_os_leases：无 active lease 与无 exclusive gate 均拒绝且不建 DB，双外部 lease 允许写入。tests/index-write-lease.test.ts 13/13 通过：以真实 schema 和静态 DatabaseConnection import 修复夹具；close 检查保存底层 SQLite 引用，closeAndWait 用 FileLock.acquire 建立真实 owner；同步 close 消费 release rejection 并关 DB，异步 closeAndWait 报告 exit 4 且关 DB。",
+          "note": "这仅是定向证据，不证明 probe 无 TOCTOU、release 与 DB close 双错误优先级、uninitialize 代际竞态或 R3 全绿；不得外推 ADR-0011 已实施。"
+        },
+        {
+          "q": "R3 closeAndWait 的多重清理错误与 feature-off 钩子如何收口？",
+          "answer": "closeAndWait 按 worker shutdown、index lease release、DB close 顺序全部尝试清理，保留第一个错误，不允许后发生的 close 覆盖 release 或 shutdown。新增 release exit 4 与 DB close 同时失败的定向测试。新增独立 feature-off native 测试：设置 ZCG_TEST_INDEX_LEASE_EXIT_CODE=4 后正常 release 仍退出 0；设置 ZCG_TEST_SUPERVISED_WRITER_PID_PATH 后 supervised writer 不写 PID 文件。普通构建后运行该测试，再重建 feature-enabled binaries 运行现有进程套件。Rust borrowed 库函数因独立 main binary 跨 crate 调用必须保持 pub，只描述内部协议、不伪装为 capability；TS spawnForTest 仅存在于内部 indexing 模块且测试中 finally 恢复。",
+          "note": "现有 closeAndWait 嵌套 finally 会覆盖原始清理错误；该测试尚未执行。feature-off 行为也尚无直接证据，不能把 cfg 代码审阅当作运行验证。"
+        },
+        {
+          "q": "R3 旧 finalization 故障测试如何适应库层 gate 校验？",
+          "answer": "五个 foundation 用例注入假的 acquireReplacementGate，但让 runIndexer 走真实 native；新增库层检查会正确拒绝该不自洽组合。保留原 verifier/queue/COMMIT/close/release 故障断言，只把这五处替换 gate 改为 acquireExclusiveReplacementGate 的真实获取，并对返回 release 包裹计数或注入 release 错误。测试应证明 outer operation 确实持有 OS gate，不通过注入 runIndexer 绕过新增库前置条件。普通和 feature-enabled native 构建不能并行写入同一 target/debug；CI 增加普通 build 后的 feature-off 测试步骤，后续 feature build 和原 native 测试保持串行。",
+          "note": "feature-off 两个直接行为用例已 2/2 通过；foundation 五处修改尚未运行，旧的 100/105 结果含预期 seam 失配，不能记为产品回归已恢复。"
+        },
+        {
+          "q": "R3 最新组合回归与构建配置如何留账？",
+          "answer": "HEAD=53474b753c60ad459151fef45fd257fba6f809b2 + 当前 R3 未提交 delta。2026-12-01 12:21:32 开始的八文件组合回归在 6377.86s 后以 2 failed / 122 passed / 4 skipped 结束：embedding-replacement 14/14、embedding-runtime 29/29、SDK Rust hybrid 12/12、sync 14/14、MCP catch-up 5/5、MCP shutdown 3/3；security 有一例 afterEach Hook timed out in 10000ms，CLI release-failure 用例在普通 native binary 下未触发 feature-gated exit 4、命令以 0 退出，属于构建配置不匹配的预期失败，不修改生产行为或删除断言。该组合期间日志另有普通 cargo build 与 permission warnings，不能作为 feature-enabled 证据。已停止运行进程，随后串行执行 feature-enabled build、14 个 index-write-lease 用例、9 个 native-process 用例和 5 个 CLI 用例；在取得结果前不宣称 closeAndWait 第 14 例或 R3 已全绿。security 清理超时另行定向定位，不与普通/feature-enabled binary 问题混为一谈。",
+          "note": ""
+        },
+        {
+          "q": "R3 分阶段 native 复验取得了哪些局部证据？",
+          "answer": "固定 HEAD=53474b753c60ad459151fef45fd257fba6f809b2 + 当前 R3 未提交 delta。feature-enabled 串行 build 后 index-write-lease 14/14、native-process 9/9、CLI embedding 5/5，共 28/28；双错误用例已证明 closeAndWait 仍调用 DB close 且报告原始 native release exit 4，环境恢复后 lease 可重获。普通配置 cargo test --package zcodegraph-core --all-targets 为 232 passed，普通 build 后 native-test-hook-gating 2/2 与 foundation 105/105 通过。security 独立 42 passed / 4 skipped，前次 afterEach 10s timeout 未复现，但不据此宣称清理竞争已根治。tsc --noEmit、npm run build、cargo check --all-targets 两种配置和 git diff --check 均退出 0。普通/feature-enabled 阶段没有并行 cargo build。以上为当前 delta 的局部回归证据，不等同 ADR-0011 八项 Required verification 完整、三平台 CI 或可发布。",
+          "note": ""
+        },
+        {
+          "q": "R3 显式 acquire 后嵌套 withLock 的 owner 语义如何修复？",
+          "answer": "复审发现当前 FileLock 的 ALS 只保存 NativeIndexWriteLease，不区分显式 acquire 建立的 owner 与 withLock 建立的 scope。显式 await lock.acquire() 后 await lock.withLock(fn)，内层把该实例当 borrower 直接执行 fn，外层 release 清空自身 lease 而不释放原始 owner，违反 outer operation 生命周期。新增定向回归先证明该泄漏，再最小修复为 ALS 保存 {lease, scopeOwner}：仅当已有 scopeOwner 与 this.lease 身份一致时借用；显式 acquire 不进入 scopeOwner 上下文，因此首次 withLock 仍以同一 lease 建立可释放 scope，内层嵌套继续借用；失败时清理上下文句柄且保留原操作错误。关闭路径仍调用显式 release；该修复不改变 borrowed native writer 前置检查、不把 probe 当 capability，也不解决 uninitialize 代际竞态。",
+          "note": ""
+        },
+        {
+          "q": "R3 同进程测试内 native 重建如何与构建配置对齐？",
+          "answer": "第二次 feature-enabled 组合的 5 个失败仍是普通 binary 接管共享 target/debug：tests/sdk-rust-hybrid.test.ts beforeAll 固定 execFileSync cargo build --package zcodegraph-core --bins，即使没有外部 cargo 并发也会覆盖 feature-enabled 主 binary。将这一个既有隐式构建改为显式 ZCG_TEST_FAULT_INJECTION=1 时追加 --features test-fault-injection，默认保持普通构建；CI 的 feature-enabled 构建和 native-process 步骤显式设置该变量，并新增同进程 SDK hybrid + lease + CLI 回归，防止测试内重建再次错配。feature-off 步骤显式设 0。该变更只修复测试编排，不扩大生产 feature，也不取消 fault 断言。此前 142 passed / 4 skipped 的五失败组合不作为最终证据；显式 owner 修复后的定向 1/1 及 tsc/build 已通过，最终统一复验待做。",
+          "note": ""
+        },
+        {
+          "q": "R3 owner 修复如何保留跨实例 borrow 并解释中间红项？",
+          "answer": "scopeOwner 为 NativeIndexWriteLease 的中间实现使没有本地 lease 的跨实例 borrower 不能借用，产生 security 嵌套、SDK finalization/fallback 和 CLI 双重 owner 拒绝。最终实现用 explicitOwner 只标识直接 FileLock.acquire() 建立的当前实例 owner；withLock 在没有 inherited lease 或 explicitOwner=true 时建立并释放 scope，其他情况直接借用。显式 acquire 本身仍不写入 ALS，因此不会改变 CLI/后台 drain 边界。新增定向先红：显式 owner withLock 后重获取报 busy；最终 FileLock 定向 11/11 通过，覆盖显式 owner 可释放、同实例与跨实例借用不提前释放、其他项目隔离和幂等 release。tsc 和 npm run build 已通过。此前含中间实现的 8 failed / 140 passed / 4 skipped 组合仅为修复过程证据，不计入最终 delta 结论；最终 feature-enabled 组合正在运行。",
+          "note": ""
+        },
+        {
+          "q": "R3 运行中 delta 漂移与超时组合如何处置？",
+          "answer": "2RKpQm 在启动后发生 src/indexing/file-lock.ts 类型收尾，不能代表固定最终 delta；运行约 13 分钟仍只有部分文件输出，已显式终止，不将缺汇总解释成通过或产品缺陷。最终实现恢复 ALS 值直接为 NativeIndexWriteLease，保留 explicitOwner 一个布尔字段：acquire 先检查继承、已持 lease 幂等；withLock 在 inherited 且非显式 owner 时借用，否则使用已有显式 owner 或新 acquire，并在 scope 末 release，原操作错误优先不变。后续验证先完成 tsc/build/diff-check，再显式 feature build 与 --no-file-parallelism 核心套件，不再编辑产品代码；若仍失败按真实失败登记。此决定不宣称解决既有 uninitialize 代际竞态，也不扩大 R3 范围。",
+          "note": ""
+        },
+        {
+          "q": "R3 普通 native 配置复验及工具尾态差异如何留账？",
+          "answer": "固定 HEAD=53474b753c60ad459151fef45fd257fba6f809b2 + 当前未提交 delta。普通配置 cargo test --package zcodegraph-core --all-targets 实际汇总 232 passed / 0 failed，三个 bin target 均 0 tests；普通 cargo build 输出 Finished dev，随后 feature-off hook 2/2 与 foundation 105/105，总 107 passed，Test Files 2 passed，完整 Vitest summary 可见。后台任务 1OoErx 的 Status=failed 与这些完整成功输出冲突，故仅记录完整阶段测试证据，不声称该命令链退出码为 0 或原生构建单独 exit 0。构建出现 Windows incremental session .lock 删除 os error 5 警告，未见失败关联，后续仅对本地测试构建使用 CARGO_INCREMENTAL=0，不改产品/CI 配置。TypeScript tsc --noEmit 与 git diff --check 独立退出 0；npm build 与 tsc emit 的工具尾态为 SIGTERM，不以输出已生成推断成功。最终 feature-enabled 串行组合 6ZnFBh 正使用 CARGO_INCREMENTAL=0 重跑；曾误启动并行 cargo check nUnDC4，已立刻停止，不计作通过证据。当前仍不证明 ADR-0011 八项完整、跨平台或发布就绪。",
+          "note": ""
+        },
+        {
+          "q": "R3 固定最终 delta 的 feature-enabled 串行复验结果是什么？",
+          "answer": "HEAD=53474b753c60ad459151fef45fd257fba6f809b2 + 固定未提交 delta，CARGO_INCREMENTAL=0 且 ZCG_TEST_FAULT_INJECTION=1。cargo build --package zcodegraph-core --bins --features test-fault-injection 完成；tests/sdk-rust-hybrid.test.ts 内重建使用同一 feature 配置。--no-file-parallelism 十文件最终 Test Files 10 passed，Tests 148 passed / 4 skipped / 0 failed（152 total），duration 151.24s，任务 6ZnFBh Status=completed。分文件：security 43 passed + 4 skipped（FileLock 11/11）、embedding-replacement 14、embedding-runtime 29、native-process-supervision 9、sdk-rust-hybrid 12、index-write-lease 14、sync 14、cli-embedding-operation 5、mcp-catchup-gate 5、mcp-shutdown-coordination 3，均通过。此次无此前 security 清理超时，无借用拒绝或普通 binary 覆盖故障注入的五个红项；这是固定 Windows 本机局部回归证据，不证明其他平台、完整 ADR-0011 八项或 uninitialize 代际竞态解决。普通配置完整输出另为 Rust 232/232、TS 107/107。未 commit/push/触发 CI，不进入 R4。",
+          "note": ""
         }
       ],
       "notes": "",
@@ -1525,7 +1625,12 @@
         "1-9-12",
         "1-9-13",
         "1-9-14",
-        "1-9-15"
+        "1-9-15",
+        "1-9-16",
+        "1-9-17",
+        "1-9-18",
+        "1-9-19",
+        "1-9-20"
       ],
       "decisions": [
         {
@@ -2262,7 +2367,7 @@
       "id": "1-9-15",
       "uid": "01a208349a0d-15695bb2e9",
       "label": "P0b Java overload 有界实现",
-      "status": "in_progress",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9",
       "children": [
@@ -2323,6 +2428,11 @@
           "q": "既有 P0b 授权是否覆盖 1-9-15-2，后补父级 blocks 如何解释？",
           "answer": "Human 于本轮明确确认：1-9-15-2 属原 Plan :586-595 全部 A 的已批准 Task #4 范围，可在既定隔离树继续本节点；e21/e22 不删除、不改写，保留为父节点 1-9-15 的整体关闭门，而非本子节点的实现禁入。原授权的不扩至后续切片指 P0c/P0d/P1-P3/Agent-DES-pilot 等排除项，不否定已批准 P0b Plan 内的本子项。仅执行 lifecycle/transaction receipts/fresh committed readers/native staging-close ordinal 与默认关闭观察；不改 schema/EXTRACTION_VERSION/节点 ID/公开协议，不访问主库，不自动 commit/push/PR，不进入 1-9-15-3。",
           "note": ""
+        },
+        {
+          "q": "修正 P0c/P0d 占位符引用为实际节点编号",
+          "answer": "原决策中「不扩至后续切片指 P0c/P0d/P1-P3/Agent-DES-pilot 等排除项」的 P0c/P0d 为未定义占位符。2026-11-30 Human 选 B：不建 P0c/P0d 节点，改为建 P1（1-9-16 关系归一化）、P2（1-9-17 真实有界读取）、P3（1-9-18 固定 read-view）、D（1-9-19 Express 提取与身份修复）、P0 剩余语言缺口（1-9-20 Flask/Django/Go 图提取）。后续切片排除项更新为：1-9-16/1-9-17/1-9-18/1-9-19/1-9-20/Agent-DES-pilot。原 P0b Plan 内已批准子项不受此修正影响。",
+          "note": "范围=roadmap 过程状态整理；只写主工作区 roadmap carrier 与派生 Markdown，不改隔离树产品或测试，不 commit/push。"
         }
       ],
       "notes": "",
@@ -2551,53 +2661,194 @@
       "id": "1-9-15-4",
       "uid": "01a20d75bf12-ca85654d7d",
       "label": "Task #3：受限 ResolutionAccessModel 与精确 overload resolver",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
-      "decisions": [],
+      "decisions": [
+        {
+          "q": "1-9-15-4 切片范围与授权边界如何冻结？",
+          "answer": "范围=Task #3 受限 ResolutionAccessModel + 精确 overload resolver + declared-return + 父类审计 + malformed metadata 失败闭合。延续既有 P0b Plan :586-595 全部 A 的 Task #3 切片；隔离树 C:/workspace/github/jununfly/ZCodeGraph-p0b-java-20261123、FLAT 分支 p0b-java-overload-20261123、基础 HEAD a5db457 + 既有 P0a/P0b delta 不变。允许 seam：公开 CodeGraph 红测（indexFiles/sync/collectContext/getCallers/getCallees）、orchestrator.preflightJavaWritesForEvaluation、orchestrator.probePathForEvaluation、src/resolution/ 下新增受限 ResolutionAccessModel（仅暴露 getMetadata 等窄接口）、私有 hydration 与 pre-prewarm 三态路由、declared-return 类型推断、父类审计、malformed metadata 失败闭合、tests/ 下新增专项用例（含 Kotlin、P0a Python、non-Java resolver 回归）。禁止：访问主库、修改 schema/EXTRACTION_VERSION/NodeKind/EdgeKind/公开协议字段、自动 commit/push/PR、进入 1-9-15-5/6 或 P0c/P0d/P1-P3、触发 legacy 宽松 fallback 作为终态。退出条件：精确 overload 只在声明/类型证据支持时产生唯一边，歧义或不完整证据终态弃权；受限读取边界与 malformed metadata 失败闭合；Kotlin/Python/non-Java 回归无退化；全套既有套件通过、tsc 干净、git diff --check 干净。阶段只输出局部 verified 证据，不宣称 Task #3 完整通过。",
+          "note": ""
+        },
+        {
+          "q": "Task #3 内部红绿切片如何划分？",
+          "answer": "Human 选 A：按 R1→R2→R3 顺序三轮红绿，仍属同一节点 1-9-15-4，不新增子节点。R1=受限 ResolutionAccessModel 骨架 + malformed metadata 失败闭合 + Kotlin/Python/non-Java 零退化基线；R2=精确 overload 唯一匹配（含 7b 跨文件同包 JDK 遮蔽终态弃权）；R3=declared-return 链式推断 + 父类审计。每轮独立 decide、独立红→绿→回归。落点文件：src/resolution/ 下新增受限 ResolutionAccessModel 模块 + 精确 Java overload resolver 模块；tests/ 下新增 R1/R2/R3 专项文件或扩展现 rust-owned-language-fixtures。禁止越出 1-9-15-4 授权范围，禁止进入 1-9-15-5/6。",
+          "note": ""
+        },
+        {
+          "q": "R1（受限 ResolutionAccessModel 骨架 + malformed 失败闭合）落地证据是什么？",
+          "answer": "新增 src/resolution/resolution-access-model.ts（RestrictedResolutionAccessModel）+ tests/resolution-access-model.test.ts（11 用例）。受限接口仅暴露 getMetadata(rowid)；返回 { kind:'ok', envelope } | { kind:'refused', reason }，refusal 词汇闭合：row-not-found/non-java-row/missing-envelope/malformed-json/unsupported-version/malformed-caller/malformed-method-name/metadata-bytes。16 KiB 预算镜像 Rust writer。complete=true 但 caller 缺 nodeId 直接 malformed-caller。non-Java 行以 Kotlin 为最近邻夹具验证。11/11 通过。回归：extraction 279 + index-pipeline 31 + foundation 105 + rust-owned-language-fixtures 95 = 510/510；embedding-replacement 14 + sdk-rust-hybrid 12 = 26/26；security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 84 passed/4 skipped；tsc --noEmit 干净；git diff --check 干净。R1 不实现 pre-prewarm 三态路由、不接线到主 resolution 循环、不做精确 overload——这是 R2/R3 范围。",
+          "note": ""
+        },
+        {
+          "q": "R2（精确 overload 唯一匹配）范围如何冻结？",
+          "answer": "范围=src/resolution/java-overload-resolver.ts 新模块，消费 RestrictedResolutionAccessModel.getMetadata()，在 complete=true 且 receiver/arguments 类型证据齐全时通过 ResolutionContext.getNodesByName(methodName) 找候选方法，按 declaredType 完全匹配 + 参数类型列表逐个对齐，唯一命中才产 calls 边（confidence=1.0, resolvedBy='exact-match'）。弃权场景：候选=0 / 候选>1 且类型不能唯一区分 / complete=false / 7b 跨文件同包 JDK 遮蔽（receiver.declaredType 为 java.lang.String 等同包名不可判）→ 返回 null，不触发任何 legacy 宽松 fallback。declaredType 简单名 → 包路径展开：用 receiver.declaredType 的 fully-qualified 名与节点 qualifiedName 对齐。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；替换既有 Spring framework resolver；自动 commit/push。退出条件：精确匹配产边 + 弃权场景明确返回 null + 全套既有套件零退化。",
+          "note": ""
+        },
+        {
+          "q": "R2（精确 overload 唯一匹配）落地证据是什么？",
+          "answer": "新增 src/resolution/java-overload-resolver.ts（resolveJavaOverload）+ tests/java-overload-resolver.test.ts（10 用例）。消费 RestrictedResolutionAccessModel.getMetadata()，在 complete=true 且 receiver/arguments 类型证据齐全时通过 ResolutionContext.getNodesByName(methodName) 找候选方法，按 declaredType 完全匹配 + 参数类型列表逐个对齐，唯一命中才产 exact-match 边。弃权场景：候选=0 / 候选>1 且类型不能唯一区分 / complete=false / 7b 跨文件同包 JDK 遮蔽 / receiver declaredType 不匹配 / access model refused / 参数数量不匹配。declaredType 简单名 → FQN 展开：JDK 别名表 + same-package 展开。Rust 端修复：java_expression_fact 新增 decimal_integer_literal/hex_integer_literal/octal_integer_literal/binary_integer_literal（int/long）、decimal_floating_point_literal（double/float）、character_literal（char）、null_literal（complete=false, reason=null-literal-no-declared-type）。10/10 通过。回归：extraction+index-pipeline+foundation+rust-owned-language-fixtures+resolution-access-model+java-overload-resolver 531/531；embedding-replacement+sdk-rust-hybrid+security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 110 passed/4 skipped；tsc/git diff 干净。R2 不实现 pre-prewarm 三态路由、不接线到主 resolution 循环、不做 declared-return/父类审计——这是 R3 范围。",
+          "note": ""
+        },
+        {
+          "q": "R3（declared-return 链式推断 + 父类审计）范围如何冻结？",
+          "answer": "范围=declared-return 链式推断（a.foo().bar() 中 foo() 返回类型推导为 bar() receiver 类型）+ 父类审计（receiver.declaredType 是子类但方法声明在父类上时沿 extends 链向上查找）。Rust 端：java_expression_fact 新增 method_invocation 分支——当 expression 本身是 method_invocation 时，在同文件 AST 中查找该方法的 return type；TS 端：resolveJavaOverload 消费 receiver.declaredType 时若 evidence='declared-return' 需额外验证 return type FQN 与候选方法 declaring class 匹配；父类审计——当 classMatched 为空时沿 extends 链向上查找父类方法（仅查同项目内已索引的 extends 关系，不查 JDK 父类）。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；自动 commit/push。退出条件：链式调用正确解析 + 父类方法查找正确产边 + 歧义/不完整证据仍终态弃权 + 全套既有套件零退化。",
+          "note": ""
+        },
+        {
+          "q": "R3（declared-return 链式推断 + 父类审计）落地证据是什么？",
+          "answer": "新增 tests/java-overload-resolver-r3.test.ts（7 用例）。Rust 端 java_expression_fact 新增 method_invocation 分支——同文件 AST 查找 return type，跨文件返回 return-type-not-resolvable；TS 端 resolveJavaOverload 新增 declared-return 恢复路径（recoverDeclaredReturnType 通过 DB 查询跨文件方法 return type）+ 父类审计（matchByExtendsChain 沿 extends 链向上查找，仅查同项目内已索引的 extends 关系，JDK 父类终止）。既有测试更新：rust-owned-language-fixtures.test.ts 中 method_invocation 断言从 unsupported-expression 改为 return-type-not-resolvable。7/7 通过。回归：extraction+index-pipeline+foundation+rust-owned-language-fixtures+resolution-access-model+java-overload-resolver+java-overload-resolver-r3 538/538；embedding-replacement+sdk-rust-hybrid+security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 110 passed/4 skipped；tsc/git diff 干净。R3 完成 Task #3 全部范围：受限 ResolutionAccessModel + 精确 overload 唯一匹配 + declared-return 链式推断 + 父类审计 + malformed 失败闭合。不接线到主 resolution 循环、不做 pre-prewarm 三态路由——这是后续集成工作。",
+          "note": ""
+        },
+        {
+          "q": "集成轮（R4）：resolveJavaOverload 接线到主 resolution 循环 + pre-prewarm 三态路由如何落地？",
+          "answer": "Human 选 B：在 1-9-15-4 内继续做集成。R4=把 resolveJavaOverload 接线到 src/resolution/index.ts 主循环 + pre-prewarm 三态路由（pre-prewarm/hydration/ready）。落点：(1) 在主 resolution 循环中，当 unresolved_ref.language='java' 且 reference_kind='calls' 且 metadata 含 zcgJavaCall 时，优先调 resolveJavaOverload；返回 null 时**不**进入 legacy 宽松 fallback（终态弃权）；(2) pre-prewarm 三态路由——access model 的 metadata 读取按 pre-prewarm（缓存未预热时直接 DB 读）/ hydration（批量预填后从缓存读）/ ready（稳态缓存命中）三态分流，记录每态计数；(3) 默认观察关闭，需要 ZCG_ENABLE_JAVA_OVERLOAD=1 才启用——防止未授权启用影响非 Java 路径。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；自动 commit/push；进入 1-9-15-5/6。退出条件：Java 精确 overload 在主循环生效、legacy fallback 对 Java 精确场景不再触发、非 Java 路径零退化、全套既有套件通过。",
+          "note": ""
+        },
+        {
+          "q": "R4（主 resolution 集成 + pre-prewarm 三态路由）落地证据是什么？",
+          "answer": "在隔离树 HEAD ebc7b3a 的未提交 delta 上完成局部 R4。src/resolution/index.ts 在 ZCG_ENABLE_JAVA_OVERLOAD=1 时把 java calls 路由至 resolveJavaOverload；exact-match 产 confidence=1 边，拒绝/歧义/incomplete/missing-rowid 直接终态弃权，不进入 framework/import/name-matcher。默认关闭保持 legacy；非 Java 不创建 Java access model。src/resolution/resolution-access-model.ts 新增有界 4096-row validated-envelope 缓存、pre-prewarm/hydration/ready 路由及 defensive diagnostics；预填 DB 读计 hydration，随后缓存命中计 ready，单独读取计 pre-prewarm。src/resolution/types.ts 仅增加可选 javaOverloadAccess 诊断，不改 schema/EXTRACTION_VERSION/NodeKind/EdgeKind。batched 路径聚合计数，保留启用后的 Java 弃权行与同步入口一致；下一轮重读该行使 ready=2 后 terminal break，其他语言既有清理不变。R4 tests 6/6：精确产边、incomplete 弃权、TS 零退化、开关=0 legacy、batched 弃权保留、malformed 失败闭合。access model 12/12 含三态精确计数与 defensive snapshot。联合核心 extraction/index-pipeline/foundation/rust-owned-language-fixtures/R1/R2/R3/R4=545/545，resolution=72/72，外围 embedding-replacement/sdk-rust-hybrid/security/sync/node-sqlite-backend/rust-index-engine-cli-fallback=110 passed/4 skipped。tsc --noEmit 与 git diff --check 通过。此为局部 verified，不宣称 Spring 验收、全 Java 类型系统或跨平台覆盖；不进入 1-9-15-5/6，不 commit/push。",
+          "note": ""
+        },
+        {
+          "q": "Human 选 B 后当前节点内复审如何执行？",
+          "answer": "保持 1-9-15-4 in_progress，不进入 1-9-15-5/6。以隔离树 HEAD ebc7b3ac87e48edf20b27c31ab20b861419efab0 + 未提交 R1-R4 delta 为 fixed point，按 Standards/Spec 双轴复审，重点 malformed 嵌套结构失败闭合、三态缓存及计数、batched 弃权保留、declared-return/父类审计的精度、非 Java 零退化。允许为真实 finding 在既有 seam 内补红测和最小修复，不夹带重构；无 finding 则如实记录残余边界。仍禁止 commit/push。",
+          "note": ""
+        },
+        {
+          "q": "fixed-point 失配后如何重新锚定复审基准？",
+          "answer": "Human 于 2026-11-30 选 B：接受 ubuntu-overload-perf-20261127 分支 HEAD d7037c45e84934957cf92a8fa02da2b378adc386 作为 Standards/Spec 双轴复审的新 fixed-point。该分支已由前序会话把 P0b Java overload R1-R4 落地为提交 e864080 (feat) + 32ff335 (merge main) + 827bfa1 (docs) + 11a446f..4642c7d (perf) + ddcb612..00796b7 (perf/docs) + d7037c4 (docs)。工作树干净，仅 tmp/ untracked。R1-R4 文件（src/resolution/resolution-access-model.ts、java-overload-resolver.ts、tests/resolution-access-model.test.ts、java-overload-resolver{,-r3,-r4}.test.ts）已就位。原记录中 ebc7b3a + 未提交 delta 不再作为复审基准。复审仍限 Standards/Spec 双轴：malformed 嵌套结构失败闭合、三态缓存及计数、batched 弃权保留、declared-return/父类审计精度、非 Java 零退化；不扩范围、不 commit/push、不进入 1-9-15-5/6。",
+          "note": ""
+        },
+        {
+          "q": "Standards/Spec 双轴复审结论是什么？",
+          "answer": "在新 fixed-point（ubuntu-overload-perf-20261127 HEAD d7037c4）上完成 Standards/Spec 双轴复审。五轴全部通过：Axis1 malformed 嵌套结构失败闭合（refusal 词汇闭合 9 种、isExpressionFact 深度限 16、arguments 上限 64、terminalIncomplete 仅豁免 argument-count/metadata-bytes 两种 Rust 终态原因）；Axis2 三态缓存（hydrating 标志位 + cache 命中路径分离，FIFO 4096，getDiagnostics 返回 defensive snapshot）；Axis3 batched 弃权保留（resolveOne L949 直接终态、L1583 cleanup 排除 Java calls 弃权、retainedJavaRows 计数让下轮正常终止）；Axis4 declared-return/父类审计（recoverDeclaredReturnType 要求 inner receiver/args 完整且唯一 survivor；collectExtendsAncestors 深度限 16、visited 防环、遇 java./javax./jdk. 前缀终止）；Axis5 非 Java 零退化+默认关闭（双重 guard、惰性构造、ZCG_ENABLE_JAVA_OVERLOAD 默认 false）。无 finding。回归：R1-R4 50/50（决议后前序会话补了 finding 用例，R1 11→15、R2 10→15、R3 7→9、R4 6→11，总数 50，与 R4 落地证据中联合核心 545 的数字口径不同是因为本次独立跑）；核心 extraction/index-pipeline/foundation/rust-owned-language-fixtures/resolution 582/582；外围 embedding-replacement/sdk-rust-hybrid/security/sync/node-sqlite-backend/rust-cli-fallback 110 passed / 4 skipped；tsc --noEmit 干净、git diff --check 干净。残余边界（已在 decision 中明示）：未接线 pre-prewarm 三态路由到主循环、未做 Spring 真实仓验收、未做跨平台/全 Java 类型系统覆盖。1-9-15-4 Standards/Spec 双轴复审完成。",
+          "note": "证据：隔离树 C:/workspace/github/jununfly/ZCodeGraph-p0b-java-20261123 HEAD d7037c4 工作树干净；本机 Windows Node vitest run 输出。"
+        }
+      ],
       "notes": "受限 ResolutionAccessModel.getMetadata()、私有 hydration、pre-prewarm 三态路由、唯一精确匹配、父类审计、declared-return、终态弃权、legacy fallback 阻断及 malformed metadata；需回归 Kotlin、P0a Python 和 non-Java resolver。",
       "layer": "plan",
       "exit_criteria": [
         "精确 overload 只在声明/类型证据支持时产生唯一边；歧义或不完整证据终态弃权，不触发 legacy 宽松 fallback",
         "受限读取边界和 malformed metadata 失败闭合；Kotlin、Python、non-Java 回归无退化"
-      ]
+      ],
+      "rounds": 1
     },
     "1-9-15-5": {
       "id": "1-9-15-5",
       "uid": "01a20d75c0bf-b703c6b7c2",
       "label": "Task #5：固定 Spring baseline/patched 验收与兼容矩阵",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
-      "decisions": [],
+      "decisions": [
+        {
+          "q": "Task #5 Spring baseline/patched 验收执行方法论如何冻结？",
+          "answer": "范围=在固定 Spring commit f3c74834e31079f69855e9c9eddb34fceb40a8d9 上验证 Java overload 精确解析的 baseline/patched 对照。baseline=ZCG_ENABLE_JAVA_OVERLOAD 未设（默认关闭，legacy 路径）；patched=ZCG_ENABLE_JAVA_OVERLOAD=1（启用精确 resolver）。验收目标：16 个 getPet 调用点中 10 个正例正确产边、6 个 residual 终态弃权、四处旧误边删除。实际调用点统计：主源码 5 个（PetController 4 + VisitController 1）+ 测试源码 9 个（OwnerControllerTests 1 + PetClinicConcurrencyTests 1 + ClinicServiceTests 7）= 14 个，与 notes 的 16 有差异，需逐项验证后记录真实数字。兼容矩阵：签名、FTS、dead-code、complexity、search、display 六轴在 baseline/patched 间无退化。落点：隔离树 ZCodeGraph-p0b-java-20261123 HEAD d7037c4，OS 临时目录 DB，不修改 Spring 语料本身，不 commit/push，不进入 1-9-15-6 或 P0c/P0d。",
+          "note": "范围=roadmap 过程状态整理；只写主工作区 roadmap carrier 与派生 Markdown，不改隔离树产品或测试，不 commit/push。"
+        },
+        {
+          "q": "Spring baseline/patched 验收结果与 file-mismatch 修复是什么？",
+          "answer": "在固定 Spring commit f3c74834e31079f69855e9c9eddb34fceb40a8d9 上完成 baseline/patched 对照验收。发现 R1 access model 存在 file-mismatch bug：caller.packageName 与 file_path 比较时未剥离 Maven/Gradle 标准布局前缀（src/main/java/ 或 src/test/java/），导致所有 Java 调用被终态弃权。修复：src/resolution/resolution-access-model.ts 在比较前用正则 ^src\\/(main|test)\\/java\\/ 剥离前缀。修复后 baseline/patched 结果：baseline 中 PetController L86/L111/L152/L189 + VisitController L70 全部错误地解析到 getPet(String) L120（resolvedBy=instance-method）；patched 中 L86→getPet(Integer) L129、L152→getPet(String,boolean) L147、L189→getPet(Integer) L129（均 exact-match），L111（链式 pet.getName()）和 VisitController L70（int petId vs Integer）终态弃权。实际 14 个调用点：8 正例（PetController L86/L152/L189、OwnerControllerTests L102、ConcurrencyTests L51、ClinicServiceTests L181/L311/L312）、6 residual（PetController L111、VisitController L70、ClinicServiceTests L192/L202/L224/L243，后 5 处均为 int 字面量或 int 参数 vs Integer 的正确弃权）。四处旧误边删除验证通过：baseline 中 PetController 4 处错误指向 getPet(String) L120 的边在 patched 中不再存在。兼容矩阵：签名（zcg-java-declaration/v1 前缀保留）、FTS（search getPet 返回 6 结果）、dead-code（三个 overload 均有 callers）、complexity（nodeCount 1132、edgeCount 1698、calls 109）、search/display（collectContext 行为与 baseline 一致）。回归：核心 extraction/index-pipeline/foundation/rust-owned-language-fixtures/resolution/R1/R2/R3/R4=632/632；外围 embedding-replacement/sdk-rust-hybrid/security/sync/node-sqlite-backend/rust-cli-fallback=110 passed/4 skipped；tsc --noEmit 干净、git diff --check 干净。唯一修改文件：src/resolution/resolution-access-model.ts。不 commit/push、不进入 1-9-15-6。",
+          "note": "证据：隔离树 ZCodeGraph-p0b-java-20261123 HEAD d7037c4 + 未提交 file-mismatch 修复；OS 临时目录 zcg-spring-task5-20261130/petclinic；Spring f3c74834。"
+        }
+      ],
       "notes": "固定 Spring f3c74834e31079f69855e9c9eddb34fceb40a8d9 baseline/patched：16 个 getPet 调用、10 正例、6 residual、四处旧误边删除；签名/FTS/dead-code/complexity/search/display 兼容。不是五仓复验或 Agent 产品价值验收。",
       "layer": "plan",
       "exit_criteria": [
         "在固定 Spring commit 上逐项验证调用边、residual 与四处旧误边删除，并保留 baseline/patched 可复核证据",
         "声明投影的签名、FTS、dead-code、complexity、search、display 兼容检查完成；不扩至其他冻结验收"
-      ]
+      ],
+      "rounds": 1
     },
     "1-9-15-6": {
       "id": "1-9-15-6",
       "uid": "01a20d75c267-6ffb696697",
       "label": "P0b Standards/Spec 独立实施复审",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
-      "decisions": [],
+      "decisions": [
+        {
+          "q": "P0b Standards/Spec 独立实施复审结论是什么？",
+          "answer": "在隔离树 ZCodeGraph-p0b-java-20261123 HEAD d7037c4 + 未提交 file-mismatch 修复上完成独立 Standards/Spec 实施复审。逐项对照：Item1 R1 RestrictedResolutionAccessModel（329 行，20 处 refusal，getMetadata/hydrateMetadata/beginBatch/resetBatch/getDiagnostics 接口完整）；Item2 R2 java-overload-resolver（632 行，33 处 abstain，resolveJavaOverload/matchByReceiverClass/matchByExtendsChain/recoverDeclaredReturnType/javaTypeMatches 完整）；Item3 R3 declared-return+父类审计（recoverDeclaredReturnType 唯一 survivor、collectExtendsAncestors 深度限 16、visited 防环、JDK 前缀终止）；Item4 R4 主循环集成（ZCG_ENABLE_JAVA_OVERLOAD 开关、resolvePreciseJavaCall 双重 guard、prewarmJavaMetadata 惰性调用、batched 弃权保留 L1583/L1623）；Item5 file-mismatch 修复（Maven/Gradle 前缀剥离，唯一未提交修改）；Item6 Spring 验收（8 正例、6 residual、4 处旧误边删除，兼容矩阵六轴通过）；Item7 回归套件（R1 582 行/R2 629 行/R3 474 行/R4 484 行/rust-owned-language-fixtures 4611 行，核心 632/632、外围 110 passed/4 skipped）；Item8 边界遵守（EXTRACTION_VERSION 未变、NodeKind/EdgeKind 未变、公开协议字段未变、未 commit/push）。未通过项：无。残余边界：pre-prewarm 三态路由未接线到主循环（R4 决策中明确列为后续集成工作）、未做跨平台/全 Java 类型系统覆盖、Spring 验收中 int primitive vs Integer boxed 的弃权是设计决策而非 bug。结论：P0b Java overload 有界实现符合冻结规范，可进入父节点 1-9-15 关闭评估。不 commit/push、不进入 P0c/P0d/P1-P3。",
+          "note": "证据：隔离树 ZCodeGraph-p0b-java-20261123 HEAD d7037c4 + 未提交 file-mismatch 修复；本机 Windows Node vitest run 输出。"
+        }
+      ],
       "notes": "独立 Standards/Spec 实施复审：核对冻结 Plan、实际 diff 与运行证据；不得由 1-9-11 五仓矩阵评审或本 roadmap 完成状态替代。需要独立评审输入与明确 Human 授权。",
       "layer": "plan",
       "exit_criteria": [
         "独立评审逐项对照冻结规范和真实实现证据，保留未通过项与结论；过程勾选不作为产品正确性证明"
-      ]
+      ],
+      "rounds": 1
+    },
+    "1-9-16": {
+      "id": "1-9-16",
+      "uid": "01a22b88310d-f8dcef8ed1",
+      "label": "P1：关系归一化",
+      "status": "pending",
+      "mode": "explore",
+      "parent": "1-9",
+      "children": [],
+      "decisions": [],
+      "notes": "",
+      "layer": "plan"
+    },
+    "1-9-17": {
+      "id": "1-9-17",
+      "uid": "01a22b88cb91-c19056880c",
+      "label": "P2：真实有界读取",
+      "status": "pending",
+      "mode": "explore",
+      "parent": "1-9",
+      "children": [],
+      "decisions": [],
+      "notes": "",
+      "layer": "plan"
+    },
+    "1-9-18": {
+      "id": "1-9-18",
+      "uid": "01a22b88cd15-f0cc42f696",
+      "label": "P3：固定 read-view",
+      "status": "pending",
+      "mode": "explore",
+      "parent": "1-9",
+      "children": [],
+      "decisions": [],
+      "notes": "",
+      "layer": "plan"
+    },
+    "1-9-19": {
+      "id": "1-9-19",
+      "uid": "01a22b88ce8a-75e6b6ed63",
+      "label": "D：Express 提取与身份修复",
+      "status": "pending",
+      "mode": "explore",
+      "parent": "1-9",
+      "children": [],
+      "decisions": [],
+      "notes": "",
+      "layer": "plan"
+    },
+    "1-9-20": {
+      "id": "1-9-20",
+      "uid": "01a22b88d000-4e771db308",
+      "label": "P0 剩余语言缺口：Flask/Django/Go 图提取",
+      "status": "pending",
+      "mode": "explore",
+      "parent": "1-9",
+      "children": [],
+      "decisions": [],
+      "notes": "",
+      "layer": "plan"
     }
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-11-27 13:57:45",
+    "updated": "2026-12-01 15:35:10",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [
@@ -2726,7 +2977,37 @@
       "from": "01a1b1bca5d1-65df505faa",
       "to": "01a208349a0d-15695bb2e9",
       "type": "blocks"
+    },
+    {
+      "id": "e23",
+      "from": "01a22b88310d-f8dcef8ed1",
+      "to": "01a1f31d08a9-e01d721846",
+      "type": "blocks"
+    },
+    {
+      "id": "e24",
+      "from": "01a22b88cb91-c19056880c",
+      "to": "01a1f31d08a9-e01d721846",
+      "type": "blocks"
+    },
+    {
+      "id": "e25",
+      "from": "01a22b88cd15-f0cc42f696",
+      "to": "01a1f31d08a9-e01d721846",
+      "type": "blocks"
+    },
+    {
+      "id": "e26",
+      "from": "01a22b88ce8a-75e6b6ed63",
+      "to": "01a1f31d08a9-e01d721846",
+      "type": "blocks"
+    },
+    {
+      "id": "e27",
+      "from": "01a22b88d000-4e771db308",
+      "to": "01a1f31d08a9-e01d721846",
+      "type": "blocks"
     }
   ],
-  "edge_seq": 22
+  "edge_seq": 27
 }

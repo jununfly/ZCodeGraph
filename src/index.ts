@@ -59,6 +59,7 @@ import { GraphTraverser, GraphQueryManager } from './graph';
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex } from './utils';
 import { FileLock } from './indexing/file-lock';
+import { IndexWriteLeaseBusyError } from './indexing/index-write-lease';
 import { FileWatcher, WatchOptions, PendingFile, LockUnavailableError } from './sync';
 import { EmbeddingRunner, embeddingEnabled } from './embedding/worker-runner';
 import { enqueueEmbeddingBatch, getEmbeddingQueueSnapshot, rebuildEmbeddingQueue, type EmbeddingQueueSnapshotEntry } from './embedding/queue';
@@ -970,7 +971,9 @@ export class CodeGraph {
       /* worker lifecycle failures must not make graph close fail */
     });
     // Release the index-write lease if held (never deletes the stable lock file).
-    void this.fileLock.release();
+    // close() cannot await. Preserve its synchronous best-effort contract while
+    // consuming native release failures; closeAndWait() is the reporting API.
+    void this.fileLock.release().catch(() => {});
     this.db.close();
   }
 
@@ -981,12 +984,33 @@ export class CodeGraph {
   async closeAndWait(): Promise<void> {
     this.unwatch();
     await this.indexMutex.withLock(async () => {
+      let cleanupError: unknown;
+      let cleanupFailed = false;
       try {
         await EmbeddingRunner.shutdownDatabase(this.db.getPath());
-      } finally {
-        await this.fileLock.release();
-        this.db.close();
+      } catch (error) {
+        cleanupError = error;
+        cleanupFailed = true;
       }
+      try {
+        await this.fileLock.release();
+      } catch (error) {
+        if (!cleanupFailed) {
+          cleanupError = error;
+          cleanupFailed = true;
+        }
+      }
+      try {
+        // Every cleanup runs, but a later close error must not replace the
+        // first shutdown or native-release failure observed by the caller.
+        this.db.close();
+      } catch (error) {
+        if (!cleanupFailed) {
+          cleanupError = error;
+          cleanupFailed = true;
+        }
+      }
+      if (cleanupFailed) throw cleanupError;
     });
   }
 
@@ -1042,12 +1066,7 @@ export class CodeGraph {
       return this.indexExternalEngine(engine, options);
     }
 
-    return this.indexMutex.withLock(async () => {
-      try {
-        await this.fileLock.acquire();
-      } catch {
-        return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
-      }
+    return this.indexMutex.withLock(() => this.fileLock.withLock(async () => {
       try {
         const before = this.queries.getNodeAndEdgeCount();
         const result = await this.orchestrator.indexAll(options.onProgress, options.signal, options.verbose);
@@ -1116,10 +1135,13 @@ export class CodeGraph {
         }
 
         return result;
-      } finally {
-        await this.fileLock.release();
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('CodeGraph database is locked by another process')) {
+          return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
+        }
+        throw error;
       }
-    });
+    }));
   }
 
   private static async openForJavaFinalization(
@@ -1160,7 +1182,7 @@ export class CodeGraph {
       markFailed?: (token: ReturnType<typeof issueJavaFinalizationToken>) => void;
     },
   ): Promise<IndexResult> {
-    return this.indexMutex.withLock(async () => {
+    return this.indexMutex.withLock(() => this.fileLock.withLock(async () => {
       // A completed batch is not a replacement barrier: the local worker must
       // exit and close its DB/vec0 handles before the Rust child may promote.
       await EmbeddingRunner.shutdownDatabase(getDatabasePath(this.projectRoot));
@@ -1393,7 +1415,7 @@ export class CodeGraph {
       if (hasOriginalError) throw originalError;
       if (hasCleanupError) throw cleanupError;
       throw new Error('External index exited without a result or error.');
-    });
+    }));
   }
 
   getEmbeddingQueueSnapshot(): EmbeddingQueueSnapshotEntry[] {
@@ -1422,12 +1444,7 @@ export class CodeGraph {
    * Uses a mutex to prevent concurrent indexing operations.
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
-    return this.indexMutex.withLock(async () => {
-      try {
-        await this.fileLock.acquire();
-      } catch {
-        return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
-      }
+    return this.indexMutex.withLock(() => this.fileLock.withLock(async () => {
       try {
         const preflight = this.orchestrator.preflightJavaWritesForEvaluation(filePaths);
         if (preflight) {
@@ -1447,10 +1464,13 @@ export class CodeGraph {
         const neededLanguages = [...new Set(plannedFilePaths.map((filePath) => detectLanguage(filePath)))];
         await loadGrammarsForLanguages(neededLanguages);
         return this.orchestrator.indexFiles(plannedFilePaths);
-      } finally {
-        await this.fileLock.release();
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('CodeGraph database is locked by another process')) {
+          return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
+        }
+        throw error;
       }
-    });
+    }));
   }
 
   /**
@@ -1546,68 +1566,68 @@ export class CodeGraph {
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
     return this.indexMutex.withLock(async () => {
       try {
-        await this.fileLock.acquire();
-      } catch {
-        return { filesChecked: 0, filesAdded: 0, filesModified: 0, filesRemoved: 0, nodesUpdated: 0, durationMs: 0 };
-      }
-      try {
-        const result = await this.orchestrator.sync(options.onProgress);
+        return await this.fileLock.withLock(async () => {
+          const result = await this.orchestrator.sync(options.onProgress);
 
-        // Cross-file finalization (e.g. NestJS RouterModule prefixes). Run on
-        // every sync that touched files so edits to `app.module.ts` propagate
-        // to controllers in unchanged files. The pass is idempotent and cheap
-        // (regex over *.module.ts only).
-        if (result.filesAdded > 0 || result.filesModified > 0) {
-          this.resolver.runPostExtract();
-        }
-
-        // Resolve references if files were updated
-        if (result.filesAdded > 0 || result.filesModified > 0) {
-          if (result.changedFilePaths) {
-            // Scope resolution to changed files (git fast path — bounded set)
-            const unresolvedRefs = this.queries.getUnresolvedReferencesByFiles(result.changedFilePaths);
-
-            options.onProgress?.({
-              phase: 'resolving',
-              current: 0,
-              total: unresolvedRefs.length,
-            });
-
-            this.resolver.resolveAndPersist(unresolvedRefs, (current, total) => {
-              options.onProgress?.({
-                phase: 'resolving',
-                current,
-                total,
-              });
-            });
-          } else {
-            // No git info — use batched resolution to avoid OOM
-            const unresolvedCount = this.queries.getUnresolvedReferencesCount();
-
-            options.onProgress?.({
-              phase: 'resolving',
-              current: 0,
-              total: unresolvedCount,
-            });
-
-            await this.resolveReferencesBatched((current, total) => {
-              options.onProgress?.({
-                phase: 'resolving',
-                current,
-                total,
-              });
-            });
+          // Cross-file finalization (e.g. NestJS RouterModule prefixes). Run on
+          // every sync that touched files so edits to `app.module.ts` propagate
+          // to controllers in unchanged files. The pass is idempotent and cheap
+          // (regex over *.module.ts only).
+          if (result.filesAdded > 0 || result.filesModified > 0) {
+            this.resolver.runPostExtract();
           }
-        }
 
-        // Refresh planner stats + checkpoint the WAL after bulk writes.
-        if (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0) {
-          this.db.runMaintenance();
-        }
+          // Resolve references if files were updated
+          if (result.filesAdded > 0 || result.filesModified > 0) {
+            if (result.changedFilePaths) {
+              // Scope resolution to changed files (git fast path — bounded set)
+              const unresolvedRefs = this.queries.getUnresolvedReferencesByFiles(result.changedFilePaths);
 
-        return result;
-      } finally {
-        await this.fileLock.release();
+              options.onProgress?.({
+                phase: 'resolving',
+                current: 0,
+                total: unresolvedRefs.length,
+              });
+
+              this.resolver.resolveAndPersist(unresolvedRefs, (current, total) => {
+                options.onProgress?.({
+                  phase: 'resolving',
+                  current,
+                  total,
+                });
+              });
+            } else {
+              // No git info — use batched resolution to avoid OOM
+              const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+
+              options.onProgress?.({
+                phase: 'resolving',
+                current: 0,
+                total: unresolvedCount,
+              });
+
+              await this.resolveReferencesBatched((current, total) => {
+                options.onProgress?.({
+                  phase: 'resolving',
+                  current,
+                  total,
+                });
+              });
+            }
+          }
+
+          // Refresh planner stats + checkpoint the WAL after bulk writes.
+          if (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0) {
+            this.db.runMaintenance();
+          }
+
+          return result;
+        });
+      } catch (error) {
+        // Preserve only acquisition's non-blocking compatibility behavior.
+        // Once acquired, sync/finalization errors still reach the caller.
+        if (!(error instanceof IndexWriteLeaseBusyError)) throw error;
+        return { filesChecked: 0, filesAdded: 0, filesModified: 0, filesRemoved: 0, nodesUpdated: 0, durationMs: 0 };
       }
     });
   }
@@ -1781,6 +1801,14 @@ export class CodeGraph {
     wait: boolean;
     permanentFailureOnModelMissing?: boolean;
   }): Promise<{ enqueued: number; processed?: number; failed?: number }> {
+    const enqueued = await this.enqueueEmbeddings();
+    if (!options.wait) return { enqueued };
+    const r = await this.drainEmbeddings(options.permanentFailureOnModelMissing ?? options.wait);
+    return { enqueued, processed: r.processed, failed: r.failed };
+  }
+
+  /** @internal Synchronous queue write belonging to the index operation. */
+  async enqueueEmbeddings(): Promise<number> {
     const vec0Path = getDefaultVec0Path(this.projectRoot);
     if (!vec0Path) {
       throw new Error(
@@ -1792,29 +1820,20 @@ export class CodeGraph {
     const rows = this.db.getDb()
       .prepare('SELECT path, content_hash FROM files')
       .all() as Array<{ path: string; content_hash: string }>;
-    const entries = rows.map((r) => ({ filePath: r.path, contentHash: r.content_hash }));
-    const enqueued = enqueueEmbeddingBatch(this.db.getDb(), entries);
+    return enqueueEmbeddingBatch(this.db.getDb(), rows.map((r) => ({ filePath: r.path, contentHash: r.content_hash })));
+  }
 
-    if (!options.wait) {
-      // 1-4-30 regression fix: in CLI mode (--with-embeddings without
-      // --wait-embeddings), starting the worker here is wrong — the
-      // worker_threads.Worker is an active handle that prevents the main
-      // process from exiting, turning a "fire-and-forget enqueue" into a
-      // synchronous 16-minute drain. The worker is meant to be spawned by a
-      // long-lived host (MCP server / FileWatcher), not by the short-lived
-      // `zcodegraph index` CLI. So: skip starting the worker entirely; the
-      // next MCP/watcher process will pick up the pending rows via its own
-      // lazy-start path (1-4-29 Q1).
-      return { enqueued };
-    }
+  /** @internal Independent worker drain; never holds the index-write lease. */
+  async drainEmbeddings(permanentFailureOnModelMissing = true): Promise<{ processed: number; failed: number }> {
+    const vec0Path = getDefaultVec0Path(this.projectRoot);
+    if (!vec0Path) throw new Error('sqlite-vec vec0 extension not found.');
     const runner = EmbeddingRunner.forDatabase({
       dbPath: this.db.getPath(),
       projectRoot: this.projectRoot,
       vec0Path,
-      permanentFailureOnModelMissing: options.permanentFailureOnModelMissing ?? options.wait,
+      permanentFailureOnModelMissing,
     });
-    const r = await runner.drainAndExit();
-    return { enqueued, processed: r.processed, failed: r.failed };
+    return runner.drainAndExit();
   }
 
   /**
@@ -3110,7 +3129,7 @@ export class CodeGraph {
    * failing to acquire it leaves the existing graph and queue untouched.
    */
   async clear(): Promise<void> {
-    await this.indexMutex.withLock(async () => {
+    await this.indexMutex.withLock(() => this.fileLock.withLock(async () => {
       await EmbeddingRunner.shutdownDatabase(getDatabasePath(this.projectRoot));
       const replacementGate = await acquireExclusiveReplacementGate(getDatabasePath(this.projectRoot));
       try {
@@ -3119,7 +3138,7 @@ export class CodeGraph {
       } finally {
         await replacementGate.release();
       }
-    });
+    }));
   }
 
   /**

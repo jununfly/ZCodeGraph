@@ -11,6 +11,7 @@ import * as os from 'os';
 import { CodeGraph } from '../src';
 import type { IndexOptions, IndexResult } from '../src';
 import { rebuildEmbeddingQueue } from '../src/embedding/queue';
+import { acquireExclusiveReplacementGate } from '../src/embedding/replacement-gate';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import { preflightJavaWrites } from '../src/extraction/java-write-preflight';
@@ -875,13 +876,14 @@ describe('Database Connection', () => {
         markFailed() {
           failureMarkers++;
         },
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.resolve();
+              await gate.release();
             },
-          });
+          };
         },
       })).rejects.toThrow(/queue reconciliation.*initial pending/i);
       expect(closes).toBe(1);
@@ -918,13 +920,14 @@ describe('Database Connection', () => {
     let reopens = 0;
     try {
       await expect(evaluate.call(cg, 'rust', {}, {
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.resolve();
+              await gate.release();
             },
-          });
+          };
         },
         async openFinalizationGraph(projectRoot, token) {
           const graph = await CodeGraph.openForJavaFinalization(projectRoot, token);
@@ -995,13 +998,15 @@ describe('Database Connection', () => {
     let reopens = 0;
     try {
       await expect(evaluate.call(cg, 'rust', {}, {
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.reject(releaseError);
+              await gate.release();
+              throw releaseError;
             },
-          });
+          };
         },
         async openFinalizationGraph(projectRoot, token) {
           const graph = await CodeGraph.openForJavaFinalization(projectRoot, token);
@@ -1074,13 +1079,15 @@ describe('Database Connection', () => {
     let reopens = 0;
     try {
       await expect(evaluate.call(cg, 'rust', {}, {
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.reject(releaseError);
+              await gate.release();
+              throw releaseError;
             },
-          });
+          };
         },
         async openFinalizationGraph(projectRoot, token) {
           const graph = await CodeGraph.openForJavaFinalization(projectRoot, token);
@@ -1519,13 +1526,14 @@ describe('Database Connection', () => {
             durationMs: 0,
           });
         },
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.resolve();
+              await gate.release();
             },
-          });
+          };
         },
         async openFinalizationGraph() {
           return {
@@ -1573,13 +1581,15 @@ describe('Database Connection', () => {
     let failureMarkers = 0;
     try {
       await expect(evaluate.call(cg, 'rust', {}, {
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.reject(releaseError);
+              await gate.release();
+              throw releaseError;
             },
-          });
+          };
         },
         async openFinalizationGraph(projectRoot, token) {
           const graph = await CodeGraph.openForJavaFinalization(projectRoot, token);
@@ -1752,13 +1762,14 @@ describe('Database Connection', () => {
             durationMs: 0,
           });
         },
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.resolve();
+              await gate.release();
             },
-          });
+          };
         },
         reopenDatabase() {
           throw reopenError;
@@ -1789,13 +1800,15 @@ describe('Database Connection', () => {
     let indexAttempts = 0;
     try {
       await expect(evaluate.call(cg, 'rust', {}, {
-        acquireReplacementGate() {
-          return Promise.resolve({
-            release() {
+        async acquireReplacementGate() {
+          const gate = await acquireExclusiveReplacementGate(getDatabasePath(tempDir));
+          return {
+            async release() {
               releases++;
-              return Promise.reject(releaseError);
+              await gate.release();
+              throw releaseError;
             },
-          });
+          };
         },
         prepareExternalIndex() {
           throw unwatchError;

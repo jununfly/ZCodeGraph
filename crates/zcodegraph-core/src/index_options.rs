@@ -63,6 +63,7 @@ impl IndexRequest {
                 }
                 "--force" => force = true,
                 "--replacement-gate-externally-held" => {}
+                "--index-write-lease-externally-held" => {}
                 #[cfg(feature = "test-fault-injection")]
                 "--test-post-commit-fts-rebuild-failure" => {
                     test_post_commit_fts_rebuild_failure = true;
@@ -73,14 +74,18 @@ impl IndexRequest {
                     i += 1;
                     java_finalization_run = args.get(i).cloned();
                     if java_finalization_run.as_deref().is_none_or(str::is_empty) {
-                        return Err("--java-finalization-run requires a non-empty value".to_string());
+                        return Err(
+                            "--java-finalization-run requires a non-empty value".to_string()
+                        );
                     }
                 }
                 "--java-finalization-pass" => {
                     i += 1;
                     java_finalization_pass = args.get(i).cloned();
                     if java_finalization_pass.as_deref().is_none_or(str::is_empty) {
-                        return Err("--java-finalization-pass requires a non-empty value".to_string());
+                        return Err(
+                            "--java-finalization-pass requires a non-empty value".to_string()
+                        );
                     }
                 }
                 "--graph-work-profile" => {
