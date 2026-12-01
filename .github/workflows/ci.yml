@@ -81,12 +81,15 @@ jobs:
           tests/rust-index-engine-cli-failure-safety.test.ts
           -t "uses the rust-hybrid indexer by default|bootstraps an uninitialized project then indexes with rust-hybrid by default|runs the packaged Rust subprocess from a bundle layout without an env override|leaves the existing TypeScript index intact when the Rust binary is unavailable"
       - name: Verify SQLite and file-lock guardrails
+        env:
+          ZCG_TEST_FAULT_INJECTION: "0"
         run: >
           npx vitest run
           tests/sqlite-backend.test.ts
           tests/concurrent-locking.test.ts
           tests/rust-index-engine-cli-failure-safety.test.ts
-          tests/index-write-lease.test.ts
+          && npx vitest run tests/index-write-lease.test.ts
+          -t "excludes a second writer and diagnoses an active OS writer|propagates lease helper process errors during release|normal release leaves the stable rendezvous file and allows repeated acquire|pins sharing-mode semantics: diagnostics never read the locked file|SIGKILL releases the OS lock without deleting the rendezvous file|force repairs malformed legacy metadata in place, never deleting the file|unlock diagnoses without deleting the lock file and fails closed on an active writer|exposes active-writer owner through the independent channel, never the locked rendezvous|ignores a stale diagnostics channel when no OS writer holds the lease|unlock reports owner diagnostics without deleting the stable lock file"
       - name: Verify test fault hooks are absent from ordinary native binaries
         shell: bash
         env:
