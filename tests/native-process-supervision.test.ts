@@ -60,6 +60,7 @@ describe('native process supervision and crash recovery', () => {
   const ownedPids = new Set<number>();
 
   beforeEach(() => {
+    ownerStderr = '';
     expect(fs.existsSync(WRITER_FIXTURE), 'run cargo build --package zcodegraph-core --bins').toBe(true);
     projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zcg-process-supervision-'));
     dbPath = path.join(projectRoot, '.zcodegraph', 'zcodegraph.db');
@@ -123,9 +124,12 @@ describe('native process supervision and crash recovery', () => {
         expect(fs.existsSync(writerState), ownerStderr).toBe(true);
       }, { timeout: 10_000 });
       await vi.waitFor(() => {
+        if (child.exitCode !== null) {
+          throw new Error(`Supervision owner exited before writer progress: ${child.exitCode}\n${ownerStderr}`);
+        }
         const state = JSON.parse(fs.readFileSync(writerState, 'utf8')) as { count: number };
-        expect(state.count).toBeGreaterThan(3);
-      });
+        expect(state.count, ownerStderr).toBeGreaterThan(3);
+      }, { timeout: 10_000 });
       const supervisorPid = readPid(supervisorPidPath);
       const writerPid = (JSON.parse(fs.readFileSync(writerState, 'utf8')) as { pid: number }).pid;
       ownedPids.add(supervisorPid);
@@ -266,7 +270,18 @@ describe('native process supervision and crash recovery', () => {
       },
     });
     try {
-      await vi.waitFor(() => finalizationStarted);
+      await Promise.race([
+        finalizationStarted,
+        operation.then((result) => {
+          throw new Error(`Index operation completed before finalization: ${JSON.stringify(result)}`);
+        }),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error(
+            `Index operation did not reach finalization within 15s; state: ${readIndexWriteLeaseDiagnostics(projectRoot).state}`,
+          )), 15_000);
+          timer.unref();
+        }),
+      ]);
       await expect(acquireIndexWriteLease(projectRoot)).rejects.toThrow(/active index writer/);
       resumeFinalization();
       const result = await operation;
@@ -348,6 +363,8 @@ describe('native process supervision and crash recovery', () => {
     const writerPidPath = path.join(projectRoot, 'writer.pid');
     const writerExitedPath = path.join(projectRoot, 'writer-exited');
     await vi.waitFor(() => {
+      expect(fs.existsSync(supervisorPidPath), ownerStderr).toBe(true);
+      expect(fs.existsSync(writerPidPath), ownerStderr).toBe(true);
       expect(fs.existsSync(writerExitedPath), ownerStderr).toBe(true);
     }, { timeout: 15_000 });
     expect(child.exitCode).toBeNull();

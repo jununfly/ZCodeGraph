@@ -19,8 +19,14 @@ fn main() {
         process::exit(2);
     });
     match wait_for_supervision(&mut child) {
-        Ok(status) => process::exit(status.code().unwrap_or(1)),
-        Err(_) => process::exit(4),
+        Ok(status) => {
+            eprintln!("test writer exited: {}", status);
+            process::exit(status.code().unwrap_or(1));
+        }
+        Err(error) => {
+            eprintln!("test writer supervision failed: {}", error);
+            process::exit(4);
+        }
     }
 }
 

@@ -7,12 +7,12 @@ const pause = process.argv.includes('--pause');
 const failEnqueue = process.argv.includes('--fail-enqueue');
 const fastembedAvailable = !process.argv.includes('--without-vec0');
 const distRoot = path.resolve(__dirname, '../../dist');
-const originalLoad = Module._load;
-Module._load = function(request, parent, isMain) {
-  // A resolution-only fastembed fixture: preflight accepts it without loading
-  // native ONNX. These tests never execute the embedding model.
-  if (request === 'fastembed' && fastembedAvailable) return {};
-  return originalLoad.call(this, request, parent, isMain);
+const originalResolveFilename = Module._resolveFilename;
+Module._resolveFilename = function(request, parent, isMain, options) {
+  // Preflight resolves fastembed; it never loads native ONNX. Intercept that
+  // resolution directly, independently of any fastembed on the host machine.
+  if (request === 'fastembed' && fastembedAvailable) return __filename;
+  return originalResolveFilename.call(this, request, parent, isMain, options);
 };
 
 const { CodeGraph } = require(path.join(distRoot, 'index.js'));

@@ -11,7 +11,7 @@ import {
 import { vec0BinaryName } from '../src/embedding/installer';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { getDatabasePath } from '../src/db';
-import { removeTempDirWithRetries } from './helpers/spawned-process-cleanup';
+import { removeTempDirWithRetries, terminateSpawnedProcess } from './helpers/spawned-process-cleanup';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLI = path.join(REPO_ROOT, 'dist', 'bin', 'zcodegraph.js');
@@ -49,7 +49,17 @@ describe('CLI embedding enqueue/drain operation boundary', () => {
     if (owner && owner.exitCode === null && owner.signalCode === null) {
       const closed = new Promise<void>((resolve) => owner!.once('close', () => resolve()));
       owner.stdin.end();
-      await closed;
+      const finished = await Promise.race([
+        closed.then(() => true),
+        new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 5_000);
+          timer.unref();
+        }),
+      ]);
+      if (!finished) {
+        await terminateSpawnedProcess(owner);
+        await closed;
+      }
     }
     if (competitor) await competitor.release();
     competitor = undefined;
@@ -64,11 +74,23 @@ describe('CLI embedding enqueue/drain operation boundary', () => {
     });
     owner.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
 
-    await vi.waitFor(() => expect(fs.existsSync(path.join(projectRoot, 'enqueue-started')), stderr).toBe(true));
+    owner.on('error', (error) => { stderr += `\nCLI owner error: ${error.message}\n`; });
+    await vi.waitFor(() => {
+      if (owner?.exitCode !== null) {
+        throw new Error(`CLI owner exited before enqueue: ${owner?.exitCode}\n${stderr}`);
+      }
+      expect(fs.existsSync(path.join(projectRoot, 'enqueue-started')), stderr).toBe(true);
+    }, { timeout: 10_000 });
     await expect(acquireIndexWriteLease(projectRoot)).rejects.toBeInstanceOf(IndexWriteLeaseBusyError);
     owner.stdin.end();
 
-    await vi.waitFor(() => expect(fs.existsSync(path.join(projectRoot, 'drain-started')), stderr).toBe(true));
+    await vi.waitFor(() => {
+      const drainStarted = fs.existsSync(path.join(projectRoot, 'drain-started'));
+      if (!drainStarted && owner?.exitCode !== null) {
+        throw new Error(`CLI owner exited before drain: ${owner?.exitCode}\n${stderr}`);
+      }
+      expect(drainStarted, stderr).toBe(true);
+    }, { timeout: 10_000 });
     competitor = await acquireIndexWriteLease(projectRoot);
     await competitor.release();
     competitor = undefined;
