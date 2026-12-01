@@ -10,6 +10,15 @@ function readWorkflow(): string {
   return fs.readFileSync(ciPath, 'utf8');
 }
 
+function readWorkflowStep(name: string): string {
+  const workflow = readWorkflow();
+  const marker = `      - name: ${name}\n`;
+  const start = workflow.indexOf(marker);
+  expect(start, `CI step not found: ${name}`).toBeGreaterThanOrEqual(0);
+  const end = workflow.indexOf('\n      - name:', start + marker.length);
+  return workflow.slice(start, end === -1 ? undefined : end);
+}
+
 describe('CI Rust packaged path coverage', () => {
   it('defines rust-packaged-path as the required Rust indexing health gate', () => {
     expect(fs.existsSync(ciPath)).toBe(true);
@@ -70,6 +79,41 @@ describe('CI Rust packaged path coverage', () => {
     expect(workflow).toContain('tests/sqlite-backend.test.ts');
     expect(workflow).toContain('tests/concurrent-locking.test.ts');
     expect(workflow).toContain('tests/rust-index-engine-cli-failure-safety.test.ts');
+  });
+
+  it('aligns native lease tests with the binary fault-injection configuration', () => {
+    const ordinary = readWorkflowStep('Verify SQLite and file-lock guardrails');
+    expect(ordinary).toContain('tests/index-write-lease.test.ts');
+    expect(ordinary).toContain('ZCG_TEST_FAULT_INJECTION: "0"');
+    const ordinaryOnlyNames = [
+      'excludes a second writer and diagnoses an active OS writer',
+      'propagates lease helper process errors during release',
+      'normal release leaves the stable rendezvous file and allows repeated acquire',
+      'pins sharing-mode semantics: diagnostics never read the locked file',
+      'SIGKILL releases the OS lock without deleting the rendezvous file',
+      'force repairs malformed legacy metadata in place, never deleting the file',
+      'unlock diagnoses without deleting the lock file and fails closed on an active writer',
+      'exposes active-writer owner through the independent channel, never the locked rendezvous',
+      'ignores a stale diagnostics channel when no OS writer holds the lease',
+      'unlock reports owner diagnostics without deleting the stable lock file',
+    ];
+    expect(ordinary).toContain(`-t "${ordinaryOnlyNames.join('|')}"`);
+    expect(ordinary.replace(/\s+/g, ' ')).toContain(
+      'tests/rust-index-engine-cli-failure-safety.test.ts && npx vitest run tests/index-write-lease.test.ts',
+    );
+    const leaseTests = fs.readFileSync(path.join(root, 'tests', 'index-write-lease.test.ts'), 'utf8');
+    const faultOnlyCount = (leaseTests.match(/process\.env\.ZCG_TEST_INDEX_LEASE_EXIT_CODE = '4';/g) ?? []).length;
+    expect(ordinaryOnlyNames).toHaveLength((leaseTests.match(/^\s+it\('/gm) ?? []).length - faultOnlyCount);
+
+    // These four cases inject native exit 4. Keep the entire file in the
+    // feature-enabled stage rather than dropping or weakening any assertion.
+    const faultEnabled = readWorkflowStep('Verify operation lease and fault-injection build alignment');
+    expect(faultEnabled).toContain('ZCG_TEST_FAULT_INJECTION: "1"');
+    expect(faultEnabled).toContain('tests/index-write-lease.test.ts');
+    expect(faultEnabled).not.toContain('--testNamePattern');
+    const hooksOff = readWorkflowStep('Verify test fault hooks are absent from ordinary native binaries');
+    expect(hooksOff).toContain('ZCG_TEST_FAULT_INJECTION: "0"');
+    expect(hooksOff).toContain('tests/native-test-hook-gating.test.ts');
   });
 
   it('runs the #692 wave-0 rust-owned fixtures, skip-debt guardrail, and activated e2e cases', () => {

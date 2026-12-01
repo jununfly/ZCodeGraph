@@ -37,14 +37,32 @@ async function main() {
       stdio: ['pipe', 'ignore', 'inherit'],
     });
     fs.writeFileSync(supervisorPidPath, String(supervisor.pid));
-  } else if (mode === 'production-index') {
+  } else if (mode === 'production-index' || mode === 'production-index-borrowed') {
     const { runRustIndexerBorrowingGate } = require(
       path.join(distRoot, 'indexing/rust-indexer.js'),
     );
-    void runRustIndexerBorrowingGate(projectRoot, {}).then(() => process.exit(0), (error) => {
+    const run = () => runRustIndexerBorrowingGate(projectRoot, {}).then(() => {
+      fs.writeFileSync(path.join(projectRoot, 'writer-exited'), 'done');
+      if (mode === 'production-index') process.exit(0);
+    }, (error) => {
       console.error(error);
       process.exit(2);
     });
+    if (mode === 'production-index-borrowed') {
+      const { FileLock } = require(path.join(distRoot, 'indexing/file-lock.js'));
+      const lock = new FileLock(path.join(projectRoot, '.zcodegraph', 'zcodegraph.lock'));
+      void lock.withLock(async () => {
+        await run();
+        // Keep the operation alive after the native writer has returned.
+        process.stdin.resume();
+        await new Promise(() => {});
+      }).catch((error) => {
+        console.error(error);
+        process.exit(2);
+      });
+    } else {
+      void run();
+    }
     process.stdin.resume();
     process.stdin.once('end', () => closeSupervisionChannel());
     // Keep the gate owner alive until the test kills it. The gate itself must

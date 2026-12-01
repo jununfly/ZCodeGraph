@@ -56,7 +56,15 @@ describe('SDK rust-hybrid full-index alignment', () => {
   const tempDirs: string[] = [];
 
   beforeAll(() => {
-    execFileSync('cargo', ['build', '--package', 'zcodegraph-core', '--bins'], {
+    execFileSync('cargo', [
+      'build',
+      '--package',
+      'zcodegraph-core',
+      '--bins',
+      ...(process.env.ZCG_TEST_FAULT_INJECTION === '1'
+        ? ['--features', 'test-fault-injection']
+        : []),
+    ], {
       cwd: path.resolve(__dirname, '..'),
       stdio: 'inherit',
     });

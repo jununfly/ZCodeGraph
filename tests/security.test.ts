@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { validateProjectPath, validatePathWithinRoot } from '../src/utils';
 import CodeGraph, { FileLock } from '../src/index';
 import { findRustCoreCommand } from '../src/indexing/rust-indexer';
+import { acquireIndexWriteLease } from '../src/indexing/index-write-lease';
 import { ToolHandler, tools } from '../src/mcp/tools';
 import { scanDirectory, isSourceFile } from '../src/extraction';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
@@ -143,6 +144,79 @@ describe('FileLock', () => {
       })
     ).rejects.toThrow('async error');
     expect(fs.existsSync(lockPath)).toBe(true);
+  });
+
+  it('should let nested project locks borrow without releasing the outer operation', async () => {
+    const outer = new FileLock(lockPath);
+    const nested = new FileLock(lockPath);
+    const otherProject = createTempDir();
+    fs.mkdirSync(path.join(otherProject, '.zcodegraph'));
+    const otherLock = new FileLock(path.join(otherProject, '.zcodegraph', 'zcodegraph.lock'));
+    const assertCompetingWriterRejected = async () => {
+      await expect(acquireIndexWriteLease(tempDir)).rejects.toThrow(/active index writer/);
+    };
+    try {
+      await outer.withLock(async () => {
+        await expect(nested.withLock(assertCompetingWriterRejected)).resolves.toBeUndefined();
+
+        // The nested release only relinquishes its borrow, not the outer lease.
+        await assertCompetingWriterRejected();
+
+        // A different project must not borrow the current project's context.
+        await expect(otherLock.acquire()).resolves.toBeUndefined();
+        await otherLock.release();
+
+        const cg = CodeGraph.initSync(tempDir);
+        try {
+          const inner = cg as unknown as {
+            orchestrator: { sync(): Promise<unknown> };
+            fileLock: FileLock;
+          };
+          const originalSync = inner.orchestrator.sync;
+          inner.orchestrator.sync = async () => {
+            await assertCompetingWriterRejected();
+            await inner.fileLock.release();
+            throw new Error('sync fixture failure');
+          };
+          await expect(cg.sync()).rejects.toThrow('sync fixture failure');
+          await assertCompetingWriterRejected();
+          inner.orchestrator.sync = originalSync;
+        } finally {
+          cg.destroy();
+        }
+      });
+      const recovered = await acquireIndexWriteLease(tempDir);
+      await recovered.release();
+    } finally {
+      await outer.release();
+      await otherLock.release();
+      cleanupTempDir(otherProject);
+    }
+  });
+
+  it('should release an explicitly acquired owner through its nested operation scope', async () => {
+    const lock = new FileLock(lockPath);
+    await lock.acquire();
+    await lock.withLock(async () => {
+      await lock.withLock(async () => {
+        await expect(acquireIndexWriteLease(tempDir)).rejects.toThrow(/active index writer/);
+      });
+      await expect(acquireIndexWriteLease(tempDir)).rejects.toThrow(/active index writer/);
+    });
+    const recovered = await acquireIndexWriteLease(tempDir);
+    await recovered.release();
+  });
+
+  it('should not release the outer lease when the same instance borrows', async () => {
+    const lock = new FileLock(lockPath);
+    await lock.withLock(async () => {
+      await lock.withLock(async () => {
+        await expect(acquireIndexWriteLease(tempDir)).rejects.toThrow(/active index writer/);
+      });
+      await expect(acquireIndexWriteLease(tempDir)).rejects.toThrow(/active index writer/);
+    });
+    const recovered = await acquireIndexWriteLease(tempDir);
+    await recovered.release();
   });
 
   it('release should be idempotent', async () => {

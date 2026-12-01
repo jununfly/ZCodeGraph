@@ -7,6 +7,7 @@ import { IndexProgress, IndexResult } from '../extraction';
 import { loadCandidateProducerRoutingConfig } from './experimental-local-config';
 import { acquireExclusiveReplacementGate, type NativeReplacementLease } from '../embedding/replacement-gate';
 import { IndexEngine } from './engine-selection';
+import { hasIndexWriteLeaseForProject } from './file-lock';
 
 interface RustIndexerOptions {
   force?: boolean;
@@ -377,6 +378,9 @@ export async function runRustIndexerBorrowingGate(
 
   if (options.force) {
     args.push('--force');
+  }
+  if (hasIndexWriteLeaseForProject(projectPath)) {
+    args.push('--index-write-lease-externally-held');
   }
   if (options.verbose) {
     args.push('--verbose');

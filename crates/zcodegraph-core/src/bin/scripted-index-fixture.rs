@@ -1,8 +1,10 @@
 //! Native test adapter for CLI argument/stdout fixtures.
 //!
 //! Production accepts only the native zcodegraph-core executable. This separate
-//! fixture owns the real OS replacement lease and supervises a scripted writer,
-//! so CLI protocol tests do not need a production bypass or a spawn monkey patch.
+//! fixture owns the real OS replacement lease and supervises a scripted writer.
+//! A packaged-layout test may substitute this fixture for the writer, but the
+//! outer operation lease is still serviced by the real native helper beside it.
+//! No production bypass or spawn monkey patch is required.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,10 @@ use zcodegraph_core::{write_scripted_index_lifecycle, IndexRequest};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("index-lease") {
+        forward_index_lease(&args);
+        return;
+    }
     let script = env::var_os("ZCG_TEST_RUST_CORE_SCRIPT").unwrap_or_else(|| {
         eprintln!("scripted-index-fixture requires ZCG_TEST_RUST_CORE_SCRIPT");
         process::exit(2);
@@ -35,6 +41,32 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+fn forward_index_lease(args: &[String]) {
+    let fixture = env::current_exe().unwrap_or_else(|error| {
+        eprintln!("scripted-index-fixture cannot locate itself: {error}");
+        process::exit(2);
+    });
+    let helper_name = env::var_os("ZCG_TEST_LEASE_HELPER_NAME").unwrap_or_else(|| {
+        eprintln!("scripted-index-fixture index-lease requires ZCG_TEST_LEASE_HELPER_NAME");
+        process::exit(2);
+    });
+    let helper = fixture.with_file_name(helper_name);
+    let status = Command::new(&helper)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "scripted-index-fixture cannot start lease helper {}: {error}",
+                helper.display()
+            );
+            process::exit(2);
+        });
+    process::exit(status.code().unwrap_or(1));
 }
 
 fn project_path(args: &[String]) -> PathBuf {
@@ -97,12 +129,24 @@ fn supervise_writer(script: &Path, args: &[String]) {
         eprintln!("scripted-index-fixture requires supervised-index index");
         process::exit(2);
     }
+    if args
+        .iter()
+        .any(|arg| arg == "--index-write-lease-externally-held")
+    {
+        let project = project_path(args);
+        if zcodegraph_core::IndexWriteLease::diagnose(&project)
+            != zcodegraph_core::RendezvousState::ActiveWriter
+        {
+            eprintln!("scripted-index-fixture requires an active outer index lease");
+            process::exit(2);
+        }
+    }
     let mut command =
         Command::new(env::var_os("ZCG_TEST_NODE_BINARY").unwrap_or_else(|| "node".into()));
-    command.arg(script).args(
-        args.iter()
-            .filter(|arg| arg.as_str() != "--replacement-gate-externally-held"),
-    );
+    command.arg(script).args(args.iter().filter(|arg| {
+        arg.as_str() != "--replacement-gate-externally-held"
+            && arg.as_str() != "--index-write-lease-externally-held"
+    }));
     command.stdin(Stdio::null());
     let mut child = spawn_supervised(&mut command).unwrap_or_else(|error| {
         eprintln!("scripted-index-fixture supervision unavailable: {error}");
@@ -110,10 +154,11 @@ fn supervise_writer(script: &Path, args: &[String]) {
     });
     match wait_for_supervision(&mut child) {
         Ok(status) if status.success() => {
-            let request = IndexRequest::from_index_args(args.to_vec(), true).unwrap_or_else(|error| {
-                eprintln!("scripted-index-fixture invalid index request: {error}");
-                process::exit(2);
-            });
+            let request =
+                IndexRequest::from_index_args(args.to_vec(), true).unwrap_or_else(|error| {
+                    eprintln!("scripted-index-fixture invalid index request: {error}");
+                    process::exit(2);
+                });
             write_scripted_index_lifecycle(Path::new(&request.index_path), &request)
                 .unwrap_or_else(|error| {
                     eprintln!("scripted-index-fixture lifecycle write failed: {error}");

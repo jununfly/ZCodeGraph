@@ -36,11 +36,46 @@ fn arm_parent_death_signal() {
 fn arm_parent_death_signal() {}
 
 fn run_supervised_index(args: Vec<String>) {
+    let borrowed_index_lease = args
+        .iter()
+        .any(|arg| arg == "--index-write-lease-externally-held");
+    if borrowed_index_lease {
+        require_active_outer_index_lease(&args);
+    }
+    let forwarded: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--index-write-lease-externally-held")
+        .cloned()
+        .collect();
+    run_supervised_writer(forwarded, borrowed_index_lease);
+}
+
+fn require_active_outer_index_lease(args: &[String]) {
+    let project = args
+        .windows(2)
+        .find(|pair| pair[0] == "--project-path")
+        .map(|pair| Path::new(&pair[1]));
+    let externally_held = project.is_some_and(|project| {
+        zcodegraph_core::IndexWriteLease::diagnose(project)
+            == zcodegraph_core::RendezvousState::ActiveWriter
+    });
+    if !externally_held {
+        eprintln!("an externally held index-write lease requires an active outer OS writer");
+        process::exit(2);
+    }
+}
+
+fn run_supervised_writer(args: Vec<String>, borrowed_index_lease: bool) {
     let executable = env::current_exe().unwrap_or_else(|error| {
         eprintln!("cannot locate native index worker: {}", error);
         process::exit(2);
     });
-    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    let mut forwarded = Vec::with_capacity(args.len() + 2);
+    if borrowed_index_lease {
+        // This private argv selector is created only after the supervisor's
+        // active-OS-writer check. A public `index` flag never enables it.
+        forwarded.push("internal-supervised-borrowed-index".to_string());
+    }
     if !args
         .iter()
         .any(|arg| arg == "--replacement-gate-externally-held")
@@ -55,6 +90,13 @@ fn run_supervised_index(args: Vec<String>) {
             eprintln!("native index process supervision unavailable: {}", error);
             process::exit(2);
         });
+    #[cfg(feature = "test-fault-injection")]
+    if let Ok(path) = env::var("ZCG_TEST_SUPERVISED_WRITER_PID_PATH") {
+        if let Err(error) = std::fs::write(path, child.id().to_string()) {
+            eprintln!("cannot record supervised writer PID: {}", error);
+            process::exit(2);
+        }
+    }
     match zcodegraph_core::process_supervision::wait_for_supervision(&mut child) {
         Ok(status) => process::exit(status.code().unwrap_or(1)),
         Err(error) if error.kind() == io::ErrorKind::Interrupted => process::exit(4),
@@ -167,6 +209,11 @@ fn run_index_write_lease(args: &[String]) {
         eprintln!("index-write lease unlock failed: {}", error);
         process::exit(4);
     }
+    #[cfg(feature = "test-fault-injection")]
+    if env::var_os("ZCG_TEST_INDEX_LEASE_EXIT_CODE").is_some_and(|value| value == "4") {
+        // Exercise the TypeScript release channel with a real native helper.
+        process::exit(4);
+    }
 }
 
 fn main() {
@@ -223,14 +270,43 @@ fn main() {
         return;
     }
 
+    let internal_borrowed_index =
+        args.first().map(String::as_str) == Some("internal-supervised-borrowed-index");
+    if internal_borrowed_index {
+        require_active_outer_index_lease(&args[1..]);
+    }
     let borrowed_replacement_gate = args
         .iter()
         .any(|arg| arg == "--replacement-gate-externally-held");
+    let borrowed_index_lease_flag = args
+        .iter()
+        .any(|arg| arg == "--index-write-lease-externally-held");
+    if borrowed_index_lease_flag {
+        eprintln!(
+            "{}",
+            error_json(
+                "an externally held index-write lease is available only through supervised-index"
+            )
+        );
+        process::exit(2);
+    }
+    if internal_borrowed_index && !borrowed_replacement_gate {
+        eprintln!(
+            "{}",
+            error_json("a borrowed index-write lease requires an externally held replacement gate")
+        );
+        process::exit(2);
+    }
     if borrowed_replacement_gate {
         arm_parent_death_signal();
         monitor_parent_stdin();
     }
-    match parse_args(args, borrowed_replacement_gate) {
+    let worker_args = if internal_borrowed_index {
+        args[1..].to_vec()
+    } else {
+        args
+    };
+    match parse_args(worker_args, borrowed_replacement_gate) {
         Ok(request) => {
             let _heap_profiler = match start_heap_profiler(&request.project_path) {
                 Ok(profiler) => profiler,
@@ -240,7 +316,9 @@ fn main() {
                 }
             };
             println!("{}", progress_json("scanning", 0, 1));
-            let result = if borrowed_replacement_gate {
+            let result = if internal_borrowed_index {
+                zcodegraph_core::run_index_with_borrowed_gate_and_index_lease(&request)
+            } else if borrowed_replacement_gate {
                 zcodegraph_core::run_index_with_borrowed_gate(&request)
             } else {
                 run_index(&request)

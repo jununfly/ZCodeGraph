@@ -1,0 +1,72 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
+const projectRoot = process.argv[2];
+const pause = process.argv.includes('--pause');
+const failEnqueue = process.argv.includes('--fail-enqueue');
+const distRoot = path.resolve(__dirname, '../../dist');
+
+const { CodeGraph } = require(path.join(distRoot, 'index.js'));
+const { createDatabase } = require(path.join(distRoot, 'db/sqlite-adapter.js'));
+const { getDatabasePath } = require(path.join(distRoot, 'db/index.js'));
+const installer = require(path.join(distRoot, 'embedding/installer.js'));
+const originalCheckEmbeddingStatus = installer.checkEmbeddingStatus;
+installer.checkEmbeddingStatus = function(root) {
+  fs.writeFileSync(path.join(projectRoot, 'embedding-preflight'), 'started');
+  // Use the documented probe seam instead of patching Node's resolver. The
+  // real package can be absent from this optional-dependency test environment;
+  // vec0 remains a real file check, and these tests never load native ONNX.
+  return originalCheckEmbeddingStatus.call(this, root, { defaultProbe() {} });
+};
+
+const inputEnded = new Promise((resolve) => {
+  process.stdin.once('end', resolve);
+  process.stdin.resume();
+});
+
+const cg = CodeGraph.initSync(projectRoot);
+const raw = createDatabase(getDatabasePath(projectRoot)).db;
+raw.prepare(
+  "INSERT INTO files(path, content_hash, language, size, modified_at, indexed_at) VALUES (?, ?, 'typescript', 1, 1, 1)",
+).run('queued.ts', 'cli-embedding-hash');
+raw.close();
+cg.close();
+
+const originalOpen = CodeGraph.open;
+CodeGraph.open = async function(...args) {
+  const marker = fs.existsSync(path.join(projectRoot, 'embedding-preflight'))
+    ? 'embedding-graph-opened'
+    : 'index-graph-opened';
+  fs.writeFileSync(path.join(projectRoot, marker), 'opened');
+  return originalOpen.apply(this, args);
+};
+const originalDestroy = CodeGraph.prototype.destroy;
+CodeGraph.prototype.destroy = function() {
+  fs.writeFileSync(path.join(projectRoot, 'graph-destroyed'), 'destroyed');
+  return originalDestroy.call(this);
+};
+const originalEnqueue = CodeGraph.prototype.enqueueEmbeddings;
+CodeGraph.prototype.enqueueEmbeddings = async function() {
+  fs.writeFileSync(path.join(projectRoot, 'enqueue-started'), 'started');
+  if (failEnqueue) throw new Error('enqueue fixture failure');
+  if (pause) await inputEnded;
+  return originalEnqueue.call(this);
+};
+CodeGraph.prototype.drainEmbeddings = async function() {
+  fs.writeFileSync(path.join(projectRoot, 'drain-started'), 'started');
+  if (pause) await inputEnded;
+  return { processed: 1, failed: 0 };
+};
+
+process.argv = [
+  process.execPath,
+  path.join(distRoot, 'bin/zcodegraph.js'),
+  'index',
+  projectRoot,
+  '--engine',
+  'typescript',
+  '--quiet',
+  '--with-embeddings',
+  ...(process.argv.includes('--wait-embeddings') ? ['--wait-embeddings'] : []),
+];
+require(path.join(distRoot, 'bin/zcodegraph.js'));
