@@ -2367,7 +2367,7 @@
       "id": "1-9-15",
       "uid": "01a208349a0d-15695bb2e9",
       "label": "P0b Java overload 有界实现",
-      "status": "completed",
+      "status": "in_progress",
       "mode": "explore",
       "parent": "1-9",
       "children": [
@@ -2661,49 +2661,49 @@
       "id": "1-9-15-4",
       "uid": "01a20d75bf12-ca85654d7d",
       "label": "Task #3：受限 ResolutionAccessModel 与精确 overload resolver",
-      "status": "completed",
+      "status": "pending",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
       "decisions": [
         {
-          "q": "1-9-15-4 切片范围与授权边界如何冻结？",
-          "answer": "范围=Task #3 受限 ResolutionAccessModel + 精确 overload resolver + declared-return + 父类审计 + malformed metadata 失败闭合。延续既有 P0b Plan :586-595 全部 A 的 Task #3 切片；隔离树 C:/workspace/github/jununfly/ZCodeGraph-p0b-java-20261123、FLAT 分支 p0b-java-overload-20261123、基础 HEAD a5db457 + 既有 P0a/P0b delta 不变。允许 seam：公开 CodeGraph 红测（indexFiles/sync/collectContext/getCallers/getCallees）、orchestrator.preflightJavaWritesForEvaluation、orchestrator.probePathForEvaluation、src/resolution/ 下新增受限 ResolutionAccessModel（仅暴露 getMetadata 等窄接口）、私有 hydration 与 pre-prewarm 三态路由、declared-return 类型推断、父类审计、malformed metadata 失败闭合、tests/ 下新增专项用例（含 Kotlin、P0a Python、non-Java resolver 回归）。禁止：访问主库、修改 schema/EXTRACTION_VERSION/NodeKind/EdgeKind/公开协议字段、自动 commit/push/PR、进入 1-9-15-5/6 或 P0c/P0d/P1-P3、触发 legacy 宽松 fallback 作为终态。退出条件：精确 overload 只在声明/类型证据支持时产生唯一边，歧义或不完整证据终态弃权；受限读取边界与 malformed metadata 失败闭合；Kotlin/Python/non-Java 回归无退化；全套既有套件通过、tsc 干净、git diff --check 干净。阶段只输出局部 verified 证据，不宣称 Task #3 完整通过。",
-          "note": ""
+          "q": "declared-return 无关类误绑定如何失败闭合？",
+          "answer": "在既有 zcgJavaCall.v1 私有 receiver 事实内保留内层 method-invocation 的嵌套 receiver 和参数，而非修改 schema、版本或公开协议；恢复 return type 前要求内层方法仅匹配其自身 receiver 类型，缺失、malformed、歧义均终态弃权。",
+          "note": "B 双轴复审：无关类同名 self() 定向测试实际生成 confidence=1 的误边；旧实现仅按全局同名方法找返回类型。"
         },
         {
-          "q": "Task #3 内部红绿切片如何划分？",
-          "answer": "Human 选 A：按 R1→R2→R3 顺序三轮红绿，仍属同一节点 1-9-15-4，不新增子节点。R1=受限 ResolutionAccessModel 骨架 + malformed metadata 失败闭合 + Kotlin/Python/non-Java 零退化基线；R2=精确 overload 唯一匹配（含 7b 跨文件同包 JDK 遮蔽终态弃权）；R3=declared-return 链式推断 + 父类审计。每轮独立 decide、独立红→绿→回归。落点文件：src/resolution/ 下新增受限 ResolutionAccessModel 模块 + 精确 Java overload resolver 模块；tests/ 下新增 R1/R2/R3 专项文件或扩展现 rust-owned-language-fixtures。禁止越出 1-9-15-4 授权范围，禁止进入 1-9-15-5/6。",
-          "note": ""
+          "q": "declared-return 复审的红绿结果？",
+          "answer": "定向误边测试已转绿，R3 8/8：无关类 self() 弃权，正常跨文件和父类链式仍可解析；不将本结果外推为节点验收。",
+          "note": "嵌套 fact 仍走受限模型；receiver/argument 完整不等于 return type 已恢复，method-invocation 保持 incomplete，由 TS 有界恢复。"
         },
         {
-          "q": "R1（受限 ResolutionAccessModel 骨架 + malformed 失败闭合）落地证据是什么？",
-          "answer": "新增 src/resolution/resolution-access-model.ts（RestrictedResolutionAccessModel）+ tests/resolution-access-model.test.ts（11 用例）。受限接口仅暴露 getMetadata(rowid)；返回 { kind:'ok', envelope } | { kind:'refused', reason }，refusal 词汇闭合：row-not-found/non-java-row/missing-envelope/malformed-json/unsupported-version/malformed-caller/malformed-method-name/metadata-bytes。16 KiB 预算镜像 Rust writer。complete=true 但 caller 缺 nodeId 直接 malformed-caller。non-Java 行以 Kotlin 为最近邻夹具验证。11/11 通过。回归：extraction 279 + index-pipeline 31 + foundation 105 + rust-owned-language-fixtures 95 = 510/510；embedding-replacement 14 + sdk-rust-hybrid 12 = 26/26；security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 84 passed/4 skipped；tsc --noEmit 干净；git diff --check 干净。R1 不实现 pre-prewarm 三态路由、不接线到主 resolution 循环、不做精确 overload——这是 R2/R3 范围。",
-          "note": ""
+          "q": "JDK 遮蔽过宽如何界定？",
+          "answer": "先红测 unrelated-package 同名 JDK 类不得让当前 receiver 弃权；仅在调用方同包或显式导入造成真实遮蔽时失败闭合，保留现有同包遮蔽用例。",
+          "note": "数组定向复验 R2 11/11 已通过；本决策仅处理类型可见性，不引入完整 Java 语义。"
         },
         {
-          "q": "R2（精确 overload 唯一匹配）范围如何冻结？",
-          "answer": "范围=src/resolution/java-overload-resolver.ts 新模块，消费 RestrictedResolutionAccessModel.getMetadata()，在 complete=true 且 receiver/arguments 类型证据齐全时通过 ResolutionContext.getNodesByName(methodName) 找候选方法，按 declaredType 完全匹配 + 参数类型列表逐个对齐，唯一命中才产 calls 边（confidence=1.0, resolvedBy='exact-match'）。弃权场景：候选=0 / 候选>1 且类型不能唯一区分 / complete=false / 7b 跨文件同包 JDK 遮蔽（receiver.declaredType 为 java.lang.String 等同包名不可判）→ 返回 null，不触发任何 legacy 宽松 fallback。declaredType 简单名 → 包路径展开：用 receiver.declaredType 的 fully-qualified 名与节点 qualifiedName 对齐。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；替换既有 Spring framework resolver；自动 commit/push。退出条件：精确匹配产边 + 弃权场景明确返回 null + 全套既有套件零退化。",
-          "note": ""
+          "q": "显式导入父类如何纳入有界父类审计？",
+          "answer": "仅从 classNode.filePath 的源码解析当前编译单元的单类型 import，匹配父类简名并要求项目内目标 FQN 唯一；忽略 wildcard/static，歧义或不可读时弃权。",
+          "note": "定向 other.Base 测试已红：resolveJavaOverload 返回 null；同包继承、override、JDK parent 既有测试保留。"
         },
         {
-          "q": "R2（精确 overload 唯一匹配）落地证据是什么？",
-          "answer": "新增 src/resolution/java-overload-resolver.ts（resolveJavaOverload）+ tests/java-overload-resolver.test.ts（10 用例）。消费 RestrictedResolutionAccessModel.getMetadata()，在 complete=true 且 receiver/arguments 类型证据齐全时通过 ResolutionContext.getNodesByName(methodName) 找候选方法，按 declaredType 完全匹配 + 参数类型列表逐个对齐，唯一命中才产 exact-match 边。弃权场景：候选=0 / 候选>1 且类型不能唯一区分 / complete=false / 7b 跨文件同包 JDK 遮蔽 / receiver declaredType 不匹配 / access model refused / 参数数量不匹配。declaredType 简单名 → FQN 展开：JDK 别名表 + same-package 展开。Rust 端修复：java_expression_fact 新增 decimal_integer_literal/hex_integer_literal/octal_integer_literal/binary_integer_literal（int/long）、decimal_floating_point_literal（double/float）、character_literal（char）、null_literal（complete=false, reason=null-literal-no-declared-type）。10/10 通过。回归：extraction+index-pipeline+foundation+rust-owned-language-fixtures+resolution-access-model+java-overload-resolver 531/531；embedding-replacement+sdk-rust-hybrid+security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 110 passed/4 skipped；tsc/git diff 干净。R2 不实现 pre-prewarm 三态路由、不接线到主 resolution 循环、不做 declared-return/父类审计——这是 R3 范围。",
-          "note": ""
+          "q": "其余 Standards/Spec finding 如何收口？",
+          "answer": "显式导入父类红测已转绿，R3 9/9；annotation receiver 属于 Task #2 已实现的终态弃权，不在本节点扩大支持。无关包 JDK 同名测试天然绿色且未进入 shadow guard，故不修改生产 guard，保留其风险说明。",
+          "note": "数组 R2 11/11；后续执行联合及 non-Java 回归，节点不标 completed。"
         },
         {
-          "q": "R3（declared-return 链式推断 + 父类审计）范围如何冻结？",
-          "answer": "范围=declared-return 链式推断（a.foo().bar() 中 foo() 返回类型推导为 bar() receiver 类型）+ 父类审计（receiver.declaredType 是子类但方法声明在父类上时沿 extends 链向上查找）。Rust 端：java_expression_fact 新增 method_invocation 分支——当 expression 本身是 method_invocation 时，在同文件 AST 中查找该方法的 return type；TS 端：resolveJavaOverload 消费 receiver.declaredType 时若 evidence='declared-return' 需额外验证 return type FQN 与候选方法 declaring class 匹配；父类审计——当 classMatched 为空时沿 extends 链向上查找父类方法（仅查同项目内已索引的 extends 关系，不查 JDK 父类）。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；自动 commit/push。退出条件：链式调用正确解析 + 父类方法查找正确产边 + 歧义/不完整证据仍终态弃权 + 全套既有套件零退化。",
-          "note": ""
+          "q": "后续双轴复审的可复现边界如何失败闭合？",
+          "answer": "将 16KiB 统一为 UTF-8 bytes；refusal 在同一 batch 内缓存，只有显式 resetBatch 才重新读取；JDK shadow 仅检查调用方同包声明；参数类型按候选声明文件的唯一单类型 import 和同包声明解析；Rust 与 TS 泛型擦除保留数组维度。以上均有红测后修复，不改变 schema、EXTRACTION_VERSION 或公开 ResolutionResult。",
+          "note": "新增 opt-in 实验 flag 注册，默认 false，非法值回退 false；未改图协议。仍在节点内复审，不进入 Spring 或独立验收。"
         },
         {
-          "q": "R3（declared-return 链式推断 + 父类审计）落地证据是什么？",
-          "answer": "新增 tests/java-overload-resolver-r3.test.ts（7 用例）。Rust 端 java_expression_fact 新增 method_invocation 分支——同文件 AST 查找 return type，跨文件返回 return-type-not-resolvable；TS 端 resolveJavaOverload 新增 declared-return 恢复路径（recoverDeclaredReturnType 通过 DB 查询跨文件方法 return type）+ 父类审计（matchByExtendsChain 沿 extends 链向上查找，仅查同项目内已索引的 extends 关系，JDK 父类终止）。既有测试更新：rust-owned-language-fixtures.test.ts 中 method_invocation 断言从 unsupported-expression 改为 return-type-not-resolvable。7/7 通过。回归：extraction+index-pipeline+foundation+rust-owned-language-fixtures+resolution-access-model+java-overload-resolver+java-overload-resolver-r3 538/538；embedding-replacement+sdk-rust-hybrid+security+sync+node-sqlite-backend+rust-index-engine-cli-fallback 110 passed/4 skipped；tsc/git diff 干净。R3 完成 Task #3 全部范围：受限 ResolutionAccessModel + 精确 overload 唯一匹配 + declared-return 链式推断 + 父类审计 + malformed 失败闭合。不接线到主 resolution 循环、不做 pre-prewarm 三态路由——这是后续集成工作。",
-          "note": ""
+          "q": "B 复审回归与双轴结论如何收口？",
+          "answer": "最终 Java/resolution 联合 149/149，extraction/version/rust-owned/non-Java 376/376；tsc、cargo check、git diff check 通过。Standards 小范围复核无新增 finding。Spec 小范围复核仅提出未复现的 wildcard/JDK 全量语义、注解 array、generic return token 等边界，不把推测当成已复现缺陷，不在本节点扩张为完整 Java 类型系统。公开事务入口重置 access model，同一事务 refusal 不可被后续 raw 值升级。",
+          "note": "长时无结果的旧双轴任务已取消，替换为限时逐文件复核；节点保持 pending/blocked，不标 completed，不进入 1-9-15-5/6。lib.rs 无 rustfmt diff，仓库格式检查仍有既有未修改文件差异。"
         },
         {
-          "q": "集成轮（R4）：resolveJavaOverload 接线到主 resolution 循环 + pre-prewarm 三态路由如何落地？",
-          "answer": "Human 选 B：在 1-9-15-4 内继续做集成。R4=把 resolveJavaOverload 接线到 src/resolution/index.ts 主循环 + pre-prewarm 三态路由（pre-prewarm/hydration/ready）。落点：(1) 在主 resolution 循环中，当 unresolved_ref.language='java' 且 reference_kind='calls' 且 metadata 含 zcgJavaCall 时，优先调 resolveJavaOverload；返回 null 时**不**进入 legacy 宽松 fallback（终态弃权）；(2) pre-prewarm 三态路由——access model 的 metadata 读取按 pre-prewarm（缓存未预热时直接 DB 读）/ hydration（批量预填后从缓存读）/ ready（稳态缓存命中）三态分流，记录每态计数；(3) 默认观察关闭，需要 ZCG_ENABLE_JAVA_OVERLOAD=1 才启用——防止未授权启用影响非 Java 路径。禁止：改 schema/EXTRACTION_VERSION/公开协议字段；自动 commit/push；进入 1-9-15-5/6。退出条件：Java 精确 overload 在主循环生效、legacy fallback 对 Java 精确场景不再触发、非 Java 路径零退化、全套既有套件通过。",
+          "q": "1-9-15-4 直接交付后的 PR 收尾如何选择？",
+          "answer": "Human 选 A：接受 e864080 与 merge 32ff335 已直接进入 origin/main 的交付结果，不创建空 PR，不执行 mainline revert/reapply。当前无本地或远端 p0b-java 功能分支可删除，main 保留。主工作区已有未提交 roadmap、草稿及 tmp/ 不覆盖、不清理。此决定仅结束交付流程，不验收节点，不进入 1-9-15-5/6。",
           "note": ""
         },
         {
@@ -2732,14 +2732,13 @@
       "exit_criteria": [
         "精确 overload 只在声明/类型证据支持时产生唯一边；歧义或不完整证据终态弃权，不触发 legacy 宽松 fallback",
         "受限读取边界和 malformed metadata 失败闭合；Kotlin、Python、non-Java 回归无退化"
-      ],
-      "rounds": 1
+      ]
     },
     "1-9-15-5": {
       "id": "1-9-15-5",
       "uid": "01a20d75c0bf-b703c6b7c2",
       "label": "Task #5：固定 Spring baseline/patched 验收与兼容矩阵",
-      "status": "completed",
+      "status": "pending",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
@@ -2760,14 +2759,13 @@
       "exit_criteria": [
         "在固定 Spring commit 上逐项验证调用边、residual 与四处旧误边删除，并保留 baseline/patched 可复核证据",
         "声明投影的签名、FTS、dead-code、complexity、search、display 兼容检查完成；不扩至其他冻结验收"
-      ],
-      "rounds": 1
+      ]
     },
     "1-9-15-6": {
       "id": "1-9-15-6",
       "uid": "01a20d75c267-6ffb696697",
       "label": "P0b Standards/Spec 独立实施复审",
-      "status": "completed",
+      "status": "pending",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
@@ -2782,12 +2780,11 @@
       "layer": "plan",
       "exit_criteria": [
         "独立评审逐项对照冻结规范和真实实现证据，保留未通过项与结论；过程勾选不作为产品正确性证明"
-      ],
-      "rounds": 1
+      ]
     },
     "1-9-16": {
       "id": "1-9-16",
-      "uid": "01a22b88310d-f8dcef8ed1",
+      "uid": "01a230931fd9-9a07cc5fc1",
       "label": "P1：关系归一化",
       "status": "pending",
       "mode": "explore",
@@ -2799,7 +2796,7 @@
     },
     "1-9-17": {
       "id": "1-9-17",
-      "uid": "01a22b88cb91-c19056880c",
+      "uid": "01a2309328b1-fb2521cf19",
       "label": "P2：真实有界读取",
       "status": "pending",
       "mode": "explore",
@@ -2811,7 +2808,7 @@
     },
     "1-9-18": {
       "id": "1-9-18",
-      "uid": "01a22b88cd15-f0cc42f696",
+      "uid": "01a2309331aa-e2f028b810",
       "label": "P3：固定 read-view",
       "status": "pending",
       "mode": "explore",
@@ -2823,7 +2820,7 @@
     },
     "1-9-19": {
       "id": "1-9-19",
-      "uid": "01a22b88ce8a-75e6b6ed63",
+      "uid": "01a230933acd-c36b30e8b0",
       "label": "D：Express 提取与身份修复",
       "status": "pending",
       "mode": "explore",
@@ -2835,7 +2832,7 @@
     },
     "1-9-20": {
       "id": "1-9-20",
-      "uid": "01a22b88d000-4e771db308",
+      "uid": "01a2309343b7-f59d6f4fc3",
       "label": "P0 剩余语言缺口：Flask/Django/Go 图提取",
       "status": "pending",
       "mode": "explore",
@@ -2848,7 +2845,7 @@
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-12-01 15:35:10",
+    "updated": "2026-12-01 15:49:26",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [
@@ -2980,31 +2977,31 @@
     },
     {
       "id": "e23",
-      "from": "01a22b88310d-f8dcef8ed1",
+      "from": "01a230931fd9-9a07cc5fc1",
       "to": "01a1f31d08a9-e01d721846",
       "type": "blocks"
     },
     {
       "id": "e24",
-      "from": "01a22b88cb91-c19056880c",
+      "from": "01a2309328b1-fb2521cf19",
       "to": "01a1f31d08a9-e01d721846",
       "type": "blocks"
     },
     {
       "id": "e25",
-      "from": "01a22b88cd15-f0cc42f696",
+      "from": "01a2309331aa-e2f028b810",
       "to": "01a1f31d08a9-e01d721846",
       "type": "blocks"
     },
     {
       "id": "e26",
-      "from": "01a22b88ce8a-75e6b6ed63",
+      "from": "01a230933acd-c36b30e8b0",
       "to": "01a1f31d08a9-e01d721846",
       "type": "blocks"
     },
     {
       "id": "e27",
-      "from": "01a22b88d000-4e771db308",
+      "from": "01a2309343b7-f59d6f4fc3",
       "to": "01a1f31d08a9-e01d721846",
       "type": "blocks"
     }
