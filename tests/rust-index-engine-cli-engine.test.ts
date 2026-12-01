@@ -177,6 +177,12 @@ describe('zcodegraph index engine CLI defaults and profiles', () => {
     const rustCore = writeFakeRustCore(packagedBinDir);
     const packagedRustCore = path.join(packagedBinDir, process.platform === 'win32' ? 'zcodegraph-core.exe' : 'zcodegraph-core');
     fs.copyFileSync(SCRIPTED_INDEX_FIXTURE_BIN, packagedRustCore);
+    // The fixture stands in for the scripted writer. The outer operation lease
+    // must still exercise the real native index-lease protocol in this layout.
+    fs.copyFileSync(
+      RUST_CORE_BIN,
+      path.join(packagedBinDir, process.platform === 'win32' ? 'zcodegraph-core-lease-helper.exe' : 'zcodegraph-core-lease-helper'),
+    );
     const packagedBin = path.join(packagedDist, 'bin', 'zcodegraph.js');
 
     const result = spawnSync(process.execPath, [
@@ -190,6 +196,7 @@ describe('zcodegraph index engine CLI defaults and profiles', () => {
         ZCG_NO_RELAUNCH: '1',
         NODE_PATH: path.resolve(__dirname, '..', 'node_modules'),
         ZCG_RUST_CORE_BINARY: undefined,
+        ZCG_TEST_LEASE_HELPER_NAME: process.platform === 'win32' ? 'zcodegraph-core-lease-helper.exe' : 'zcodegraph-core-lease-helper',
         ZCG_TEST_RUST_CORE_SCRIPT: rustCore,
         ZCG_TEST_NODE_BINARY: process.execPath,
       },

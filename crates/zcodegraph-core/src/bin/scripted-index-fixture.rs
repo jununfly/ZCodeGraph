@@ -1,8 +1,10 @@
 //! Native test adapter for CLI argument/stdout fixtures.
 //!
 //! Production accepts only the native zcodegraph-core executable. This separate
-//! fixture owns the real OS replacement lease and supervises a scripted writer,
-//! so CLI protocol tests do not need a production bypass or a spawn monkey patch.
+//! fixture owns the real OS replacement lease and supervises a scripted writer.
+//! A packaged-layout test may substitute this fixture for the writer, but the
+//! outer operation lease is still serviced by the real native helper beside it.
+//! No production bypass or spawn monkey patch is required.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,10 @@ use zcodegraph_core::{write_scripted_index_lifecycle, IndexRequest};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("index-lease") {
+        forward_index_lease(&args);
+        return;
+    }
     let script = env::var_os("ZCG_TEST_RUST_CORE_SCRIPT").unwrap_or_else(|| {
         eprintln!("scripted-index-fixture requires ZCG_TEST_RUST_CORE_SCRIPT");
         process::exit(2);
@@ -35,6 +41,32 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+fn forward_index_lease(args: &[String]) {
+    let fixture = env::current_exe().unwrap_or_else(|error| {
+        eprintln!("scripted-index-fixture cannot locate itself: {error}");
+        process::exit(2);
+    });
+    let helper_name = env::var_os("ZCG_TEST_LEASE_HELPER_NAME").unwrap_or_else(|| {
+        eprintln!("scripted-index-fixture index-lease requires ZCG_TEST_LEASE_HELPER_NAME");
+        process::exit(2);
+    });
+    let helper = fixture.with_file_name(helper_name);
+    let status = Command::new(&helper)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "scripted-index-fixture cannot start lease helper {}: {error}",
+                helper.display()
+            );
+            process::exit(2);
+        });
+    process::exit(status.code().unwrap_or(1));
 }
 
 fn project_path(args: &[String]) -> PathBuf {
