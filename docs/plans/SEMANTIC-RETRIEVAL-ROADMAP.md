@@ -750,7 +750,7 @@ durable-citation: forbidden
 promote-via: ADR|design|contract|runtime-evidence
 -->
 
-> 数据文件: `semantic-retrieval-roadmap.json` | 最后更新: 2026-12-01 15:49:26
+> 数据文件: `semantic-retrieval-roadmap.json` | 最后更新: 2026-12-02 16:36:20
 
 [~][X+] 1. 语义检索独立项目：真实基准、效果验证与证据门控集成
     ├── [ ][X+] 1-8. 跨线治理与执行前置

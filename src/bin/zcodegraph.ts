@@ -2154,8 +2154,11 @@ program
 
       if (options.force) {
         // Force is metadata repair, not a mutual-exclusion bypass.
-        if (diagnoseIndexWriteLease(projectPath) === 'active-writer') {
-          error('An active index writer holds the OS lock; --force cannot override it.');
+        const state = diagnoseIndexWriteLease(projectPath);
+        if (state !== 'not-locked') {
+          error(state === 'active-writer'
+            ? 'An active index writer holds the OS lock; --force cannot override it.'
+            : 'Cannot determine a safe, unlocked index lock state; --force failed closed. No lock file was deleted.');
           process.exit(1);
           return;
         }

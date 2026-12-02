@@ -1048,6 +1048,71 @@
           "q": "R3 固定最终 delta 的 feature-enabled 串行复验结果是什么？",
           "answer": "HEAD=53474b753c60ad459151fef45fd257fba6f809b2 + 固定未提交 delta，CARGO_INCREMENTAL=0 且 ZCG_TEST_FAULT_INJECTION=1。cargo build --package zcodegraph-core --bins --features test-fault-injection 完成；tests/sdk-rust-hybrid.test.ts 内重建使用同一 feature 配置。--no-file-parallelism 十文件最终 Test Files 10 passed，Tests 148 passed / 4 skipped / 0 failed（152 total），duration 151.24s，任务 6ZnFBh Status=completed。分文件：security 43 passed + 4 skipped（FileLock 11/11）、embedding-replacement 14、embedding-runtime 29、native-process-supervision 9、sdk-rust-hybrid 12、index-write-lease 14、sync 14、cli-embedding-operation 5、mcp-catchup-gate 5、mcp-shutdown-coordination 3，均通过。此次无此前 security 清理超时，无借用拒绝或普通 binary 覆盖故障注入的五个红项；这是固定 Windows 本机局部回归证据，不证明其他平台、完整 ADR-0011 八项或 uninitialize 代际竞态解决。普通配置完整输出另为 Rust 232/232、TS 107/107。未 commit/push/触发 CI，不进入 R4。",
           "note": ""
+        },
+        {
+          "q": "R3 合并后推进剩余债务的基线与授权如何界定？",
+          "answer": "Human 于 2026-12-01 明确开始推进 ADR-0011 剩余债务，Scope gate=Product execution；解除 R3 收尾时不自动进入 R4 的限制，但不视为已完成 ADR 或授权无限扩张。fixed-point=main ecf2a70e3c43a8d7e972b2a5af7d00f2399f768，远端 main 一致；R3 merge=6da410dee252d83e74e401226f8af0fbf490a29b，main run 46624501643 最终五项全绿，仅作为已交付切片证据。既有未跟踪 tmp/ 排除。保持 1-8-1 pending、0/8 完整口径和原硬预算，不创建子节点、不推进其他路线。先形成可执行的有界切片，经 Human 选择后才修改 src/tests/CI；当前允许 roadmap 过程更新，不自动 commit/push/PR。",
+          "note": "核对 ADR-0011 Required verification 与现有实现：index lease 已接线，uninitialize 代际竞态仍为独立缺口；ADR Implementation status 仍停在 R2 前，属于文档漂移。R4 暂作为候选切片名，不预设一次性完成全部八项。"
+        },
+        {
+          "q": "R3 后八项 Required verification 的证据边界和下一推荐切片是什么？",
+          "answer": "固定 main ecf2a70e3c43a8d7e972b2a5af7d00f2399f768；仅依据代码、测试及 main 6da410de 的 CI run 46624501643（failed-only 重跑后五项 job 全 success）复盘。八项矩阵：1 部分证实：已有 TS/native 短时互斥及 hybrid 外层 lease 测试，但缺 TS/TS、Rust/Rust、TS/Rust、Rust-hybrid/other-writer 四组合均超过两分钟且挂起时不准入的证据；2 部分证实：已有 SIGKILL、OS 释放、rendezvous 保留测试，异常句柄终止的独立场景未映射完整；3 部分证实：已有 parent-sigkill、channel-eof、真实 SQLite descendant、production/borrowed writer，但 SIGKILL、process crash、parent-exit race、独立 supervision-channel failure 尚不是完整独立矩阵；4 部分证实：已有 nested FileLock/CodeGraph 借用、finalization/queue-rebuild 等覆盖，全部 clear/rebuild/staging/promotion/metadata/enqueue 的组合未完整映射；5 部分证实：稳定文件、重复 acquire/release、unlock/close 错误及借用者不误释放已有测试，跨进程 release 组合未完整映射；6 部分证实：legacy/malformed、active/no-lock、目录、Unix symlink、force 有局部测试，path escape、permissions、unsupported filesystem/Adapter、Windows link/reparse 缺完整证据；7 部分证实：现有 native tests 确实在 ubuntu-latest/macos-15/windows-2025 CI 运行，但其所覆盖的断言不能替代三平台上1-6未覆盖场景；8 部分证实：独立 worker 不借用 index lease、replacement gate、old-handle/queue-rebuild/uninit-active-worker 均有测试，最终 worker/replacement 合同映射仍未闭合。独立风险：src/index.ts uninitialize() 在 fileLock.release() 后删除 .zcodegraph，简单再包 withLock 不能解决稳定 rendezvous 被删除的代际竞态，须独立协议设计。推荐候选 R4-A 只处理 #1：真实进程、确定性屏障、四组合、超过两分钟、平台真实挂起/恢复，竞争者始终不得进入，普通 release 后允许进入且 rendezvous 不删除；优先只改测试和测试 fixture，不重写 lease，不夹带 #2-8 或 uninit。验收需三平台真实 CI 证据；本地 Windows 通过不是完成。若测试揭示产品缺陷，停止该证据切片并提交新 fixed-point/修复范围，不夹带修复。备选 R4-B=#6 异常/Adapter 矩阵；R4-C=uninitialize 代际协议与竞态测试。Human 选择 A/B/C 后才修改 src/tests/CI；当前只更新 roadmap，不自动 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "Human 选择 R4-A 后，测试 seam、进程组合和停止条件如何固定？",
+          "answer": "Human 已明确选择 A。R4-A 仅实现 Required verification #1，固定 main ecf2a70e3c43a8d7e972b2a5af7d00f2399f768。批准 seam：公共 FileLock acquire/withLock/release、真实 zcodegraph-core index-lease、现有 production-index-borrowed 外层 operation/native-writer 路径；fixture 可通过正常 stdin EOF 触发 release，不增加产品跳过锁、短租约或测试超时参数。四行：TS holder/TS competitor、Rust/Rust、TS/Rust、Rust-hybrid owner/Rust competitor；Rust-hybrid 必须先跑真实 native writer 返回，再保持外层 lease。独立测试 fixture 实现 Unix SIGSTOP/SIGCONT 和 Windows 整进程 suspend/resume，挂起目标是诊断确认的 OS-lock holder，而非只挂 Node 父进程或线程。每行 holder 确认 acquired 后先拒绝 competitor，真实 suspend，持有至少125000ms，期间及到期 competitor 均退出3不得 acquired，诊断仍 active-writer；resume 后通过正常 release，允许新 writer 获取并正常释放，rendezvous 始终保留。真实 elapsed monotonic 断言；本地诊断可用测试环境缩短，CI 环境拒绝缩短。新增 tests/index-write-lease-long-hold.test.ts、tests/fixtures/index-lease-owner.cjs、独立 Rust process-control fixture 及 Cargo bin 声明；既有 supervision fixture 仅新增正常释放模式。CI 普通/故障注入 binaries 构建后运行该文件；不改生产 src/Rust 锁实现。若出现真实互斥红项或需改产品代码，立即停止并另行确认 fixed-point/范围。完成要求本地定向类型检查/短 smoke/完整125秒 Windows 四组合和 diff check，随后 PR 三平台真实 CI；本地通过不宣称#1或ADR全部完成。不自动 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "R4-A 实现与验证如何收口，是否允许扩大为 ADR 完成？",
+          "answer": "测试/fixture 与 CI 已落地，生产 src 和锁实现未改。新增长时进程测试、TS owner fixture、Windows/Unix 真实 suspend/resume fixture 与 Cargo test bin；hybrid fixture 仅在 ZCG_TEST_BORROWED_NORMAL_RELEASE=1 时通过显式 release 命令走正常 FileLock.withLock 清理并退出，原 EOF/SIGKILL 路径不变。短 smoke 四组合 4/4、CI 合同 8/8、tsc --noEmit 和 git diff --check 通过。既有 hybrid borrowed-writer 回归在一次测试 fixture 语法编辑失误后修复，最终定向用例通过。完整 Windows 125 秒四组合验收后台进行中，须待最终输出，不能提前记为完成。Rust cargo fmt 的剩余差异全部位于未修改的基线 index_write_lock.rs，不夹带格式化；新 process-control fixture 已按其格式输出修正。ADR 旧 implementation status 未在本切片改写；#1 和 ADR-0011 仍待本机长时结果及三平台真实 CI。未自动 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "R4-A hybrid 长时释放后 close 超时如何处置？",
+          "answer": "两次 Windows hybrid 完整 125 秒运行均先观察到 owner exit 0/close 0 和 released，随后新 once(close) 监听超时。最小真实 Node 子进程探针证实已发生的 close 不会向晚注册监听重放，故仅调整测试观察 seam：启动进程即保存 close code/signal，release 与 competitor 等待该持久 Promise 并保留有界超时及正常退出断言。四组合短 smoke 4/4、既有 borrowed-writer 崩溃恢复定向回归 1/1、tsc、fixture 语法、CI 合同 8/8 通过。不得将短 smoke 或先前不同 fixture 版本的单组结果拼成完整长时通过；同版本 Windows 四组合 125 秒终验进行中。生产锁实现不变，ADR 旧 Implementation status 不在本证据切片夹带改写。",
+          "note": ""
+        },
+        {
+          "q": "R4-A 同版本 Windows 四组合首轮通过后的复核发现是什么？",
+          "answer": "关闭观察竞态修复后的同版本 Windows 四组合完整终验通过（SJegWV，510.17 秒；各组 128365/126747/127031/127495ms）。只读复核发现测试专用 Windows process-control 的 acknowledgment 仍过弱：单次线程快照可能遗漏后续创建线程，SuspendThread 返回 previous>0 即失败会在错误路径留下已部分挂起的 holder；不能据此关闭本机验收。继续限定在测试 fixture：改用有界重复枚举、仅对未挂起线程各增加一次计数并确认最终所有线程均已挂起，控制计数比例；消除测试重复 suspend 会重复增加计数的问题。补强后重新跑同版本完整 Windows 四组合，不把 SJegWV 外推为最终通过。生产锁实现、CI 125 秒门与正常释放/重新获取/稳定文件断言不变，不改 ADR 或其他路线。",
+          "note": ""
+        },
+        {
+          "q": "Windows 测试挂起为何改用整进程操作？",
+          "answer": "只读复核及本机 windows-sys 0.59 API 检查后，取消原先逐线程重复快照方案。测试专用 process-control fixture 现用 ntdll NtSuspendProcess/NtResumeProcess 作用于整个 holder 进程，以 OpenProcess(PROCESS_SUSPEND_RESUME) 和 GetProcessTimes 绑定 PID+创建时间；使用现有 Wdk NtQueryInformationThread(ThreadSuspendCount) 枚举全部线程并验证 suspend 后每线程计数恰为1、resume 后为0，无新增 crate。suspend 前计数必须为0；resume 读取与 suspend 相同回执，不覆盖已有外部挂起；回执写失败/验证失败有有界回滚。测试在挂起前/中/到期/恢复后核对 OS 状态，Unix 另用 ps stat 验证 T 状态。该实现仍只是测试 fixture，不修改生产 process supervision 或 lease。编译错误（resume 局部 bool 遮蔽函数）已修正，scoped cargo build/rustfmt/tsc 输出成功，但一次命令尾有 Sandbox 无资源提示，不据此宣称整条独立 exit 证据。正在运行短 smoke，终验仍须同版本完整四组 125 秒。",
+          "note": ""
+        },
+        {
+          "q": "R4-A 整进程终验 Moxtti 的真实失败点与后续边界是什么？",
+          "answer": "固定最终候选版本的本机 Windows 完整终验 Moxtti（GITHUB_ACTIONS=true、125000ms）共511.00秒：TS/TS 128717ms与Rust/Rust 127024ms通过；TS/Rust 126731ms与Rust-hybrid/Rust 127997ms失败。失败均位于125秒到期、第三次competitor exit3之后，进入resume时的前置ThreadSuspendCount检查：线程51056与36096分别由1变0，控制器拒绝恢复，afterEach再次恢复也按同一前置拒绝，随后清理使两个PID不再有可枚举线程。日志中没有任何competitor acquired，不可把此测试fixture/进程控制红项改写为lease互斥失效或通过。两个旧长时通过任务和短smoke均不替代本次同版本结果。保持生产src/Rust锁实现不变，不弱化任何挂起断言；先诊断线程生命周期，区分存活线程恢复与已退出线程观察，再重跑同一最终版本的完整四组合。若必须改产品代码则停止并重新确认范围。",
+          "note": "证据 tests/index-write-lease-long-hold.test.ts、crates/zcodegraph-core/src/bin/process-control-fixture.rs、任务 Moxtti；#1和ADR-0011均未完成。"
+        },
+        {
+          "q": "R4-A 带诊断的 Windows 完整复验如何收口，哪些红项不能隐去？",
+          "answer": "整进程控制版本在 Moxtti 出现2 passed/2 failed后，仅增加测试诊断：记录挂起及到期时的完整线程ID/计数，并在resume前置失败时输出suspend receipt与observed counts；没有放宽任何锁/挂起断言，也没有改生产代码。短smoke QBGNcE 4/4未复现异常，不计长时证据。随后同版本完整Windows复验yoxf2f（GITHUB_ACTIONS=true，ZCG_TEST_FAULT_INJECTION=1）以512.18秒4/4通过，各组129019/127145/127470/127979ms。每组初始、挂起中、超过120秒后的competitor均close/exit3且无acquired；挂起和到期时全部线程ID一致且计数均为1，resume后为0；owner正常close0/release，新writer获取并正常释放，rendezvous持续存在。hybrid的suspend目标是诊断确认的外层index-lease PID，而非Node父进程。既有borrowed-writer崩溃恢复定向1/1、CI合同ci-rust-packaged-path 8/8、tsc、fixture语法、scoped rustfmt及git diff check通过。必须保留：Moxtti的线程计数间歇异常未在后续诊断中复现，原因尚未定位，不得声称已修复或永不再现；本轮本地通过不替代真实远端三平台CI。R4-A本机测试/fixture/CI delta可交Human复核，节点仍pending、Required verification #1未完整验收、ADR-0011未实施。未自动commit/push/PR，不启动R4-B/R4-C。",
+          "note": "证据任务yoxf2f、Moxtti、QBGNcE；tests/index-write-lease-long-hold.test.ts、crates/zcodegraph-core/src/bin/process-control-fixture.rs、.github/workflows/ci.yml。"
+        },
+        {
+          "q": "Human 开始 R4-B 的范围授权是什么？",
+          "answer": "Scope=Product execution；Human于2026-12-02明确开始R4-B，只推进ADR-0011 Required verification #6异常与Adapter矩阵。沿用当前fixed-point eccf2a70e3c43a8d7e972b2a5af7d00f2399f768及未提交R4-A delta，不覆盖、不清理、不自动commit/push/PR。先以ADR #6逐项对账现有生产行为/测试，固定公共seam与有界切片，再测试优先实现。若需产品修复，只限R4-B证明的真实#6缺陷并报告，不将本切片扩为R4-A线程控制返工、R4-C代际协议、embedding replacement或整体ADR实施。本机Windows测试不代替三平台真实证据，#6未完成时不宣称ADR-0011完成。",
+          "note": "下一步：异常/Adapter矩阵与测试seam。"
+        },
+        {
+          "q": "R4-B #6 的有界异常与 Adapter 验收矩阵是什么？",
+          "answer": "采用三层有界矩阵：A真实CLI/TS公共FileLock边界——未初始化、合法但missing rendezvous的diagnose/repair、malformed legacy、directory、symlink/junction store与rendezvous（创建成功时）、真实native helper失败/缺失时withLock回调零执行，force只有own-OS-lock repair且任何invalid/unknown不得删除/替换路径；B真实native故障注入——只在test-fault-injection binary内部于IndexWriteLease::acquire进入后、try_lock/write_metadata/write_diagnostics及diagnose probe注入Unsupported/PermissionDenied/Other，不允许mock OS锁断言，锁不可用须在任何metadata/diagnostic或回调write之前fail-closed，release/Drop不删除；C平台资格——root运行或POSIX无权限位不可模拟PermissionDenied，Unix只能源码门控fault注入并交CI，symlink/junction创建失败/不支持要记环境限制，不得静默skip为通过。新增focused R4-B tests+test-only Rust fixture env hooks，复用真实zcodegraph-core index-lease、TS acquire/FileLock和现有CLI，不新增公共生产env，不改embedding replacement gate，不改R4-A进程控制。先用native真实red/green确定产品缺陷；若#6需要生产修复仅限锁模块/TS lease及测试，不做R4-C或整体实施。",
+          "note": "矩阵逐项：missing/invalid/active/malformed/directory/symlink/path escape/permissions/unsupported/lock failure/diagnostics failure。"
+        },
+        {
+          "q": "R4-B 中段红项与验证边界如何收敛？",
+          "answer": "2026-12-03 R4-B 中段：扩展 tests/index-write-lease-adapter-matrix.test.ts 覆盖 lock/metadata/diagnostics/open/probe/unlock 的 unsupported/permission/other；FileLock callback 在 acquisition failure 零执行。修正两处测试假设：DIAGNOSTICS 失败发生在已获锁 metadata 写入后，因此不得要求 metadata 回滚，只要求拒绝、diagnostic sentinel 不变且释放可恢复；UNLOCK fault 必须在 helper 启动前注入以覆盖 stdin EOF release。诊断 probe 红项证明 src/bin/zcodegraph.ts 原 force 只拒绝 active-writer 会在 unknown/unsupported 下继续 repair；最小修复为仅 not-locked 可进入 repair。Windows 显式 ACL deny 使真实 native permission 返回 5、force 返回 1，恢复后 sentinel 不变；Git Bash whoami.exe 工具解析已用 System32 绝对路径修正。Windows 文件 symlink 因 EPERM 显式 skipped，不能称真实通过；root POSIX 权限位也不作证据。移除 Rust 进程 env 单测避免并行污染，统一真实独立 helper 进程；新增 feature-off gating 并把矩阵接进既有 operation-lease 三平台阶段。当前局部矩阵 20 passed/1 skipped，待 feature-off、既有回归和最终同版本复核；#6、ADR-0011 和 1-8-1 均不得据此标完成。",
+          "note": ""
+        },
+        {
+          "q": "R4-B 最终定向证据与停止边界是什么？",
+          "answer": "2026-12-03 最终候选：tests/index-write-lease-adapter-matrix.test.ts 21 passed/1 skipped，既有 tests/index-write-lease.test.ts 14/14，CI 合同 8/8；同一 fault-enabled native 构建合计 43 passed/1 skipped。npm run build、tsc --noEmit、git diff --check 通过。feature-off binary 的 native-test-hook-gating 3/3，证明 LOCK/METADATA/DIAGNOSTICS/OPEN/PROBE/UNLOCK fault env 全部不生效；普通构建真实 Windows ACL deny 同样使 native exit 5、force exit 1，恢复后 sentinel 不变。路径补测覆盖 missing/invalid/uninitialized，不在 project 外创建 rendezvous。活动 OS writer 的既有 force 拒绝 14 项回归未削弱。剩余边界：Windows file symlink 本机 EPERM 显式 skipped，Unix CI 必须执行；真实 Unix 权限位需非 root，root 不算；unsupported filesystem 只是受控注入而非真实网络 FS 资格证明。本次不自动 commit/push/PR，不启动 R4-C；Required verification #6 不标完整验收，ADR-0011 与 1-8-1 保持未完成。",
+          "note": ""
         }
       ],
       "notes": "",
@@ -2845,7 +2910,7 @@
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-12-01 15:49:26",
+    "updated": "2026-12-02 16:36:20",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [

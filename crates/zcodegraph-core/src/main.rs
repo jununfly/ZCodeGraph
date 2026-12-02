@@ -172,6 +172,7 @@ fn run_index_write_lease(args: &[String]) {
             eprintln!("{}", error);
             process::exit(match error.kind() {
                 io::ErrorKind::WouldBlock => 3,
+                io::ErrorKind::PermissionDenied => 5,
                 io::ErrorKind::Unsupported => 5,
                 _ => 2,
             });

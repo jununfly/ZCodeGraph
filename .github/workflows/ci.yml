@@ -117,6 +117,8 @@ jobs:
           npx vitest run
           tests/sdk-rust-hybrid.test.ts
           tests/index-write-lease.test.ts
+          tests/index-write-lease-adapter-matrix.test.ts
+          tests/index-write-lease-long-hold.test.ts
           tests/cli-embedding-operation.test.ts
       - name: Verify visualize (self-contained HTML, isolated fixture)
         run: >

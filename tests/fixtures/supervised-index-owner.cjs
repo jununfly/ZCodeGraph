@@ -12,9 +12,19 @@ const distRoot = path.resolve(__dirname, '../../dist');
 const childProcess = require('node:child_process');
 const originalSpawn = childProcess.spawn;
 let closeSupervisionChannel = () => {};
+let closeIndexLeaseChannel = () => {};
 childProcess.spawn = function(command, args, options) {
   const child = originalSpawn.call(this, command, args, options);
   if (Array.isArray(args) && args.includes('supervised-index')) {
+    fs.writeFileSync(supervisorPidPath, String(child.pid));
+    closeSupervisionChannel = () => child.stdin.end();
+    process.once('supervision-fixture-eof', closeSupervisionChannel);
+    child.once('close', () => process.off('supervision-fixture-eof', closeSupervisionChannel));
+  }
+  if (Array.isArray(args) && args.includes('index-lease')) {
+    closeIndexLeaseChannel = () => child.stdin.end();
+    process.once('index-lease-fixture-eof', closeIndexLeaseChannel);
+    child.once('close', () => process.off('index-lease-fixture-eof', closeIndexLeaseChannel));
     fs.writeFileSync(supervisorPidPath, String(child.pid));
     closeSupervisionChannel = () => child.stdin.end();
     process.once('supervision-fixture-eof', closeSupervisionChannel);
@@ -53,9 +63,29 @@ async function main() {
       const lock = new FileLock(path.join(projectRoot, '.zcodegraph', 'zcodegraph.lock'));
       void lock.withLock(async () => {
         await run();
-        // Keep the operation alive after the native writer has returned.
+        // The real native writer has returned; the outer operation still owns
+        // its OS lease. The opt-in release command leaves the operation through
+        // ordinary withLock cleanup; legacy EOF/SIGKILL cases are unchanged.
+        console.log(JSON.stringify({ state: 'acquired', holder: 'rust-hybrid' }));
         process.stdin.resume();
-        await new Promise(() => {});
+        if (process.env.ZCG_TEST_BORROWED_NORMAL_RELEASE === '1') {
+          await new Promise((resolve) => {
+            const onCommand = (chunk) => {
+              if (chunk.toString().trim() !== 'release') return;
+              process.stdin.off('data', onCommand);
+              resolve();
+            };
+            process.stdin.on('data', onCommand);
+          });
+          process.emit('index-lease-fixture-eof');
+          console.log(JSON.stringify({ state: 'release-signalled', holder: 'rust-hybrid' }));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        } else {
+          await new Promise(() => {});
+        }
+      }).then(() => {
+        console.log(JSON.stringify({ state: 'released', holder: 'rust-hybrid' }));
+        if (process.env.ZCG_TEST_BORROWED_NORMAL_RELEASE === '1') process.exit(0);
       }).catch((error) => {
         console.error(error);
         process.exit(2);

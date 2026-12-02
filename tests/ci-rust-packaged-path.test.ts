@@ -110,6 +110,7 @@ describe('CI Rust packaged path coverage', () => {
     const faultEnabled = readWorkflowStep('Verify operation lease and fault-injection build alignment');
     expect(faultEnabled).toContain('ZCG_TEST_FAULT_INJECTION: "1"');
     expect(faultEnabled).toContain('tests/index-write-lease.test.ts');
+    expect(faultEnabled).toContain('tests/index-write-lease-adapter-matrix.test.ts');
     expect(faultEnabled).not.toContain('--testNamePattern');
     const hooksOff = readWorkflowStep('Verify test fault hooks are absent from ordinary native binaries');
     expect(hooksOff).toContain('ZCG_TEST_FAULT_INJECTION: "0"');

@@ -122,7 +122,7 @@ tree-sitter-swift = "=0.6.0"
 tree-sitter-typescript = "0.23"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Test-only SQLite authorizer fault injection; the production writer does not
@@ -139,6 +139,10 @@ test-fault-injection = ["rusqlite/hooks"]
 [[bin]]
 name = "scripted-index-fixture"
 path = "src/bin/scripted-index-fixture.rs"
+
+[[bin]]
+name = "process-control-fixture"
+path = "src/bin/process-control-fixture.rs"
 
 [lib]
 name = "zcodegraph_core"

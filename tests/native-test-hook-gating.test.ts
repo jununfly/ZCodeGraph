@@ -83,4 +83,39 @@ describe('native test hooks in a feature-off binary', () => {
     expect(fault.status, `${fault.stdout}\n${fault.stderr}`).toBe(2);
     expect(fault.stderr).toContain('unknown argument: --test-post-commit-fts-rebuild-failure');
   }, 30_000);
+
+  it('ignores every index-lease Adapter fault hook in the feature-off binary', () => {
+    const lockPath = path.join(projectRoot, '.zcodegraph', 'zcodegraph.lock');
+    const diagnosticPath = path.join(projectRoot, '.zcodegraph', 'index-lease.diagnostics.json');
+    fs.writeFileSync(lockPath, 'feature-off sentinel');
+    fs.writeFileSync(diagnosticPath, 'feature-off diagnostic sentinel');
+    const env = {
+      ...process.env,
+      NODE_OPTIONS: '',
+      ZCG_TEST_INDEX_LEASE_LOCK_FAULT: 'permission',
+      ZCG_TEST_INDEX_LEASE_METADATA_FAULT: 'permission',
+      ZCG_TEST_INDEX_LEASE_DIAGNOSTICS_FAULT: 'permission',
+      ZCG_TEST_INDEX_LEASE_OPEN_FAULT: 'permission',
+      ZCG_TEST_INDEX_LEASE_PROBE_FAULT: 'permission',
+      ZCG_TEST_INDEX_LEASE_UNLOCK_FAULT: 'permission',
+    };
+    const acquired = spawnSync(NATIVE_CORE, ['index-lease', '--project-path', projectRoot], {
+      env,
+      input: '',
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    expect(acquired.status, acquired.stdout + acquired.stderr).toBe(0);
+    expect(acquired.stdout).toContain('acquired');
+    expect(fs.readFileSync(lockPath, 'utf8')).toContain('"protocol":1');
+    expect(fs.readFileSync(diagnosticPath, 'utf8')).toContain('"pid"');
+
+    const repaired = spawnSync(NATIVE_CORE, ['index-lease', '--project-path', projectRoot, '--repair'], {
+      env,
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    expect(repaired.status, repaired.stdout + repaired.stderr).toBe(0);
+    expect(repaired.stdout.trim()).toBe('repaired');
+  }, 30_000);
 });

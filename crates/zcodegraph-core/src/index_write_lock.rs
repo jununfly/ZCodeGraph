@@ -42,6 +42,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::replacement_gate::{try_lock, try_unlock};
 
+#[cfg(feature = "test-fault-injection")]
+fn inject_adapter_fault(stage: &str) -> io::Result<()> {
+    let selector = format!("ZCG_TEST_INDEX_LEASE_{stage}_FAULT");
+    let kind = std::env::var(&selector)
+        .ok()
+        .and_then(|value| match value.as_str() {
+            "unsupported" => Some(io::ErrorKind::Unsupported),
+            "permission" => Some(io::ErrorKind::PermissionDenied),
+            "other" => Some(io::ErrorKind::Other),
+            _ => None,
+        });
+    if let Some(kind) = kind {
+        return Err(io::Error::new(
+            kind,
+            format!("test-only index-lease {stage} adapter failure"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "test-fault-injection"))]
+fn inject_adapter_fault(_stage: &str) -> io::Result<()> {
+    Ok(())
+}
+
 pub const RENDEZVOUS_FILE: &str = "zcodegraph.lock";
 /// Independent, never-locked diagnosis channel (ADR-0011 §4). It is a normal
 /// regular file in the same validated `.zcodegraph` store, so a cross-process
@@ -265,14 +290,44 @@ fn read_diagnostics(project_path: &Path) -> Option<LeaseOwner> {
 }
 
 impl IndexWriteLease {
+    fn try_lock_for_index_lease(file: &File) -> io::Result<()> {
+        inject_adapter_fault("LOCK")?;
+        try_lock(file, true)
+    }
+
+    fn write_metadata_for_index_lease(file: &mut File) -> io::Result<u64> {
+        inject_adapter_fault("METADATA")?;
+        write_metadata_in_place(file)
+    }
+
+    fn write_diagnostics_for_index_lease(project_path: &Path, acquired_at: u64) -> io::Result<()> {
+        inject_adapter_fault("DIAGNOSTICS")?;
+        write_diagnostics(project_path, acquired_at)
+    }
+
+    fn open_for_diagnosis(path: &Path) -> io::Result<File> {
+        inject_adapter_fault("OPEN")?;
+        open_rendezvous(path)
+    }
+
+    fn try_lock_for_diagnosis(file: &File) -> io::Result<()> {
+        inject_adapter_fault("PROBE")?;
+        try_lock(file, true)
+    }
+
+    fn try_unlock_for_index_lease(file: &File) -> io::Result<()> {
+        inject_adapter_fault("UNLOCK")?;
+        try_unlock(file)
+    }
+
     /// Acquire the exclusive OS lock before any write. On `WouldBlock` or an
     /// unsupported Adapter this fails closed; there is no PID/stale fallback
     /// and no unlocked write path.
     pub fn acquire(project_path: &Path) -> io::Result<Self> {
         let path = validated_rendezvous_path(project_path)?;
         let mut file = open_rendezvous(&path)?;
-        try_lock(&file, true)?;
-        let acquired_at = match write_metadata_in_place(&mut file) {
+        Self::try_lock_for_index_lease(&file)?;
+        let acquired_at = match Self::write_metadata_for_index_lease(&mut file) {
             Ok(acquired_at) => acquired_at,
             Err(error) => {
                 let _ = try_unlock(&file);
@@ -282,7 +337,7 @@ impl IndexWriteLease {
         // A writer whose owner diagnostics cannot be published would be
         // unverifiable. Fail closed before returning a lease; the rendezvous
         // file is never deleted on this path.
-        if let Err(error) = write_diagnostics(project_path, acquired_at) {
+        if let Err(error) = Self::write_diagnostics_for_index_lease(project_path, acquired_at) {
             let _ = try_unlock(&file);
             return Err(error);
         }
@@ -296,7 +351,7 @@ impl IndexWriteLease {
     /// Explicit release surfaces unlock errors (Required verification item 5).
     /// The rendezvous file is left in place.
     pub fn release(mut self) -> io::Result<()> {
-        let result = try_unlock(&self.file);
+        let result = Self::try_unlock_for_index_lease(&self.file);
         if result.is_ok() {
             self.released = true;
         }
@@ -310,11 +365,14 @@ impl IndexWriteLease {
             Ok(path) => path,
             Err(_) => return RendezvousState::InvalidRendezvous,
         };
-        let file = match open_rendezvous(&path) {
+        let file = match Self::open_for_diagnosis(&path) {
             Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                return RendezvousState::UnsupportedAdapter
+            }
             Err(_) => return RendezvousState::Unknown,
         };
-        match try_lock(&file, true) {
+        match Self::try_lock_for_diagnosis(&file) {
             Ok(()) => {
                 let _ = try_unlock(&file);
                 RendezvousState::NotLocked
