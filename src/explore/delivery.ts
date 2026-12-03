@@ -110,6 +110,11 @@ function requirementGap(
   };
 }
 
+function hasOperationRelationBlocker(gap: EvidenceGap): boolean {
+  return gap.reason === 'graph-semantics-blocker'
+    && /^gap-relation-rel-v1-[0-9a-f]{64}-[a-z-]+$/.test(gap.id);
+}
+
 function obligationGapReason(
   requirements: readonly EvidenceRequirement[],
   gaps: readonly EvidenceGap[],
@@ -183,7 +188,7 @@ function deriveFinalResiduals(options: {
   // returned. Otherwise ambiguity can be rendered yet still score complete.
   for (const gap of gaps) {
     if (options.obligations.some((obligation) => obligation.required
-        && `gap-${obligation.id}` === gap.id)) {
+        && (`gap-${obligation.id}` === gap.id || obligation.gapId === gap.id))) {
       requiredObligationGapIds.add(gap.id);
     }
   }
@@ -386,7 +391,8 @@ export function deliverExploreAnswer(
   });
   const { gaps, obligations, requiredObligationGapIds } = finalResiduals;
   const hasRequiredGap = input.searchExhausted || gaps.some((gap) => requiredIds.has(gap.id)
-    || requiredObligationGapIds.has(gap.id) || gap.reason === 'query-interpretation');
+    || requiredObligationGapIds.has(gap.id) || gap.reason === 'query-interpretation'
+    || hasOperationRelationBlocker(gap));
   const allRequiredSatisfied = obligations.some((obligation) => obligation.required)
     && obligations.every((o) => !o.required || o.disposition === 'satisfied')
     && !input.searchExhausted;

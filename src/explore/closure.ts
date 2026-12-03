@@ -28,7 +28,6 @@ import { deriveObligationDisposition } from './obligations';
 import type { AnchorMatch } from './anchors';
 import type { ExpansionResult } from './expansion';
 import type { TracePath } from './obligations';
-import type { EvidenceRelation } from './obligations';
 import type { EvidenceGap } from './ledger';
 
 // Re-export EvidenceGap for callers that don't import ledger directly.
@@ -177,18 +176,10 @@ export interface ClosureResult {
 }
 
 /**
- * Close every required obligation through the discovered traces and
- * relations. For each obligation, find evidence requirements that
- * satisfy its role:
- *
- *   - definition: the anchor node itself.
- *   - invocation-site: a direct-call relation whose target is the
- *     anchor (incoming) or source is the anchor (outgoing).
- *   - registration-site / scheduling-site: a relation with the
- *     corresponding semantics that touches the anchor.
- *   - condition / state-mutation / alternative-branch / exception-
- *     branch: source sites attached to relevant relations.
- *   - supporting: any path-node / path-relation on a trace.
+ * Definition obligations retain their direct anchor evidence. Mechanism-role
+ * obligations require structured role/target/direction bindings that are not
+ * present in this slice, so touching relations cannot satisfy them. Supporting
+ * relations remain graph assertions and require their own verified site.
  *
  * Graph-semantics blockers (§432-§434) become explicit gaps; they
  * never silently close an obligation.
@@ -201,19 +192,61 @@ export function closeObligations(
 ): ClosureResult {
   const obligations: QueryObligation[] = [];
   const requirements: EvidenceRequirement[] = [];
-  const gaps: EvidenceGap[] = [...interpretation.interpretationGaps];
+  const gaps: EvidenceGap[] = [
+    ...interpretation.interpretationGaps,
+    ...expansion.relationBlockers.map((blocker) => ({
+      id: `gap-relation-${blocker.relationId}-${blocker.code}`,
+      reason: 'graph-semantics-blocker' as const,
+      detail: `${blocker.code}: ${blocker.detail}`,
+    })),
+  ];
+  const blockerGapIdsByRelation = new Map<string, string[]>();
+  for (const blocker of expansion.relationBlockers) {
+    const ids = blockerGapIdsByRelation.get(blocker.relationId) ?? [];
+    ids.push(`gap-relation-${blocker.relationId}-${blocker.code}`);
+    blockerGapIdsByRelation.set(blocker.relationId, ids);
+  }
   const anchorById = new Map(anchors.map((a) => [a.nodeId, a]));
+
+  const unresolvedRole = (obligation: QueryObligation, detail: string): void => {
+    const gapId = `gap-${obligation.id}`;
+    if (!gaps.some((gap) => gap.id === gapId)) {
+      gaps.push({ id: gapId, reason: 'graph-semantics-blocker', detail });
+    }
+    obligation.gapId = gapId;
+  };
 
   // Helper: register a requirement and link it to its obligation.
   const addRequirement = (
     obligation: QueryObligation,
-    partial: Omit<EvidenceRequirement, 'obligationIds' | 'disposition'>,
+    partial: Omit<EvidenceRequirement, 'obligationIds' | 'disposition'>
+      & Pick<Partial<EvidenceRequirement>, 'disposition'>,
   ): EvidenceRequirement => {
+    const relationBlockerGapIds = partial.relationId
+      ? blockerGapIdsByRelation.get(partial.relationId) : undefined;
+    const relationBlockerGapId = relationBlockerGapIds?.[0];
+    const missingSource = partial.role !== 'definition' && !partial.source;
+    const reasonCode = relationBlockerGapId ? 'graph-semantics-blocker'
+      : partial.reasonCode ?? (missingSource ? 'graph-semantics-blocker' : undefined);
     const req: EvidenceRequirement = {
       ...partial,
       obligationIds: [obligation.id],
-      disposition: 'returned',
+      disposition: relationBlockerGapId || missingSource ? 'omitted' : partial.disposition ?? 'returned',
+      reasonCode,
+      gapId: relationBlockerGapId ?? partial.gapId,
+      relationBlockerGapIds,
     };
+    if (missingSource && !relationBlockerGapId) {
+      gaps.push({
+        id: partial.id,
+        reason: 'graph-semantics-blocker',
+        detail: 'selected relationship has no exact observation or structured role site',
+      });
+      req.gapId = partial.id;
+    }
+    if (relationBlockerGapId) {
+      unresolvedRole(obligation, `Relation ${partial.relationId} has a normalization blocker`);
+    }
     requirements.push(req);
     obligation.requirementIds.push(req.id);
     return req;
@@ -251,88 +284,16 @@ export function closeObligations(
         });
         break;
       }
-      case 'invocation-site': {
-        // Find direct-call relations touching the anchor.
-        let found = 0;
-        for (const rel of expansion.relations.values()) {
-          if (rel.semantics !== 'direct-call') continue;
-          if (rel.sourceNodeId !== matchedAnchor.nodeId && rel.targetNodeId !== matchedAnchor.nodeId) continue;
-          addRequirement(ob, {
-            id: `req-inv-${rel.id}`,
-            kind: 'path-relation',
-            role: 'invocation-site',
-            requirement: 'required',
-            relationId: rel.id,
-            provenance: rel.provenance,
-            source: rel.site,
-          });
-          found += 1;
-        }
-        if (found === 0) {
-          gaps.push({
-            id: `gap-${ob.id}`,
-            reason: 'graph-semantics-blocker',
-            detail: `No direct-call relation touching anchor ${matchedAnchor.nodeId}`,
-          });
-        }
-        break;
-      }
+      case 'invocation-site':
       case 'registration-site':
-      case 'scheduling-site': {
-        const wanted: EvidenceRelation['semantics'] =
-          ob.role === 'registration-site' ? 'registration' : 'scheduling';
-        let found = 0;
-        for (const rel of expansion.relations.values()) {
-          if (rel.semantics !== wanted) continue;
-          if (rel.sourceNodeId !== matchedAnchor.nodeId && rel.targetNodeId !== matchedAnchor.nodeId) continue;
-          addRequirement(ob, {
-            id: `req-${ob.role}-${rel.id}`,
-            kind: 'relationship-site',
-            role: ob.role,
-            requirement: 'required',
-            relationId: rel.id,
-            provenance: rel.provenance,
-            source: rel.site ?? rel.provenance.registeredAt,
-          });
-          found += 1;
-        }
-        if (found === 0) {
-          gaps.push({
-            id: `gap-${ob.id}`,
-            reason: 'graph-semantics-blocker',
-            detail: `No ${wanted} relation touching anchor ${matchedAnchor.nodeId}`,
-          });
-        }
-        break;
-      }
+      case 'scheduling-site':
       case 'condition':
       case 'state-mutation':
       case 'alternative-branch':
       case 'exception-branch': {
-        // These require source-site evidence on relations. Slice 3.5
-        // baseline: look for relations whose site is known.
-        let found = 0;
-        for (const rel of expansion.relations.values()) {
-          if (rel.sourceNodeId !== matchedAnchor.nodeId && rel.targetNodeId !== matchedAnchor.nodeId) continue;
-          if (!rel.site) continue;
-          addRequirement(ob, {
-            id: `req-${ob.role}-${rel.id}`,
-            kind: 'relationship-site',
-            role: ob.role,
-            requirement: 'required',
-            relationId: rel.id,
-            provenance: rel.provenance,
-            source: rel.site,
-          });
-          found += 1;
-        }
-        if (found === 0) {
-          gaps.push({
-            id: `gap-${ob.id}`,
-            reason: 'graph-semantics-blocker',
-            detail: `No source-site evidence for ${ob.role} at anchor ${matchedAnchor.nodeId}`,
-          });
-        }
+        // No structured target/role/direction binding exists yet. Do not
+        // infer one from touching edges, keywords or registration text.
+        unresolvedRole(ob, `No structured role/target/direction binding for ${ob.role}`);
         break;
       }
       case 'external-terminal':

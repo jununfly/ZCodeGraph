@@ -238,6 +238,8 @@ export interface EvidenceRequirement {
   disposition: 'returned' | 'degraded' | 'omitted';
   reasonCode?: string;
   gapId?: string;
+  /** Complete internal relation-blocker links; gapId retains the first stable residual. */
+  relationBlockerGapIds?: readonly string[];
 }
 
 // ===========================================================================

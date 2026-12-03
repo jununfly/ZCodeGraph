@@ -92,6 +92,65 @@ describe('Slice 4 delivered-file maxFiles and ledger', () => {
     expect('dispositions' in result && result.dispositions).toHaveLength(3);
   });
 
+  it('counts an operation-level normalization blocker even with supporting evidence returned', () => {
+    const input = deliveryInput([atom('a', 'a.ts', 'source', 1)], 1);
+    const result = deliverExploreAnswer({
+      ...input,
+      requirements: input.requirements.map((req) => ({ ...req, requirement: 'supporting' as const })),
+      gaps: [{
+        id: `gap-relation-rel-v1-${'a'.repeat(64)}-unavailable-candidate-identity`,
+        reason: 'graph-semantics-blocker', detail: 'candidate identity unavailable',
+      }],
+    }, prepareExploreDelivery(4096, [], 0));
+    expect('report' in result && result.report.status).toBe('partial');
+  });
+
+  it('preserves a required obligation gap linked to a blocked supporting requirement', () => {
+    const relationId = `rel-v1-${'b'.repeat(64)}`;
+    const relationGapId = `gap-relation-${relationId}-unavailable-candidate-identity`;
+    const input = deliveryInput([atom('a', 'a.ts', 'source', 1)], 1);
+    const result = deliverExploreAnswer({
+      ...input,
+      requirements: input.requirements.map((req) => ({
+        ...req, requirement: 'supporting' as const, relationId,
+        disposition: 'omitted' as const, reasonCode: 'graph-semantics-blocker', gapId: relationGapId,
+      })),
+      obligations: input.obligations.map((ob) => ({ ...ob, gapId: 'gap-ob-req-a' })),
+      gaps: [{ id: relationGapId, reason: 'graph-semantics-blocker', detail: 'candidate identity unavailable' }],
+    }, prepareExploreDelivery(4096, [], 0));
+    expect('report' in result && result.report.status).toBe('partial');
+    expect('report' in result && result.report.coverage).toMatchObject({ status: 'partial' });
+    expect('report' in result && result.report.coverage.obligations[0]).toMatchObject({
+      required: true, disposition: 'omitted', gapId: 'gap-ob-req-a',
+    });
+    expect('report' in result && result.report.coverage.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: relationGapId, reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ id: 'gap-ob-req-a', reason: 'graph-semantics-blocker' }),
+    ]));
+  });
+
+  it('retains all blocker links when a shared relation requirement is canonicalized', () => {
+    const relationId = `rel-v1-${'c'.repeat(64)}`;
+    const blockerGapIds = [
+      `gap-relation-${relationId}-invalid-occurrence-position`,
+      `gap-relation-${relationId}-unverified-position-attribution`,
+    ];
+    const input = deliveryInput([atom('a', 'a.ts', 'source', 1)], 1);
+    const requirement = {
+      ...input.requirements[0]!, requirement: 'supporting' as const, relationId,
+      disposition: 'omitted' as const, reasonCode: 'graph-semantics-blocker',
+      gapId: blockerGapIds[0], relationBlockerGapIds: blockerGapIds,
+    };
+    const result = deliverExploreAnswer({
+      ...input, requirements: [requirement, requirement],
+      obligations: input.obligations.map((ob) => ({ ...ob, gapId: 'gap-ob-req-a' })),
+      gaps: blockerGapIds.map((id) => ({ id, reason: 'graph-semantics-blocker' as const, detail: id })),
+    }, prepareExploreDelivery(4096, [], 0));
+    expect('report' in result && result.report.status).toBe('partial');
+    expect('report' in result && result.report.coverage.gaps.map((gap) => gap.id))
+      .toEqual(expect.arrayContaining(blockerGapIds));
+  });
+
   it('does not report a maxFiles location-only atom as a satisfied obligation', () => {
     const result = delivery([atom('a', 'a.ts', 'a', 1), atom('b', 'b.ts', 'b', 1)], 1);
     expect('report' in result && result.report.status).toBe('partial');

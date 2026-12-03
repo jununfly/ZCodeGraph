@@ -80,8 +80,8 @@ describe('Slice 3.6 — end-to-end pipeline', () => {
     expect(defObs.every((o) => o.disposition === 'satisfied')).toBe(true);
     const invObs = closure.obligations.filter((o) => o.role === 'invocation-site');
     expect(invObs.length).toBeGreaterThan(0);
-    expect(invObs.every((o) => o.disposition === 'satisfied')).toBe(true);
-    expect(closure.gaps.filter((g) => g.reason === 'graph-semantics-blocker')).toHaveLength(0);
+    expect(invObs.every((o) => o.disposition === 'unresolved')).toBe(true);
+    expect(closure.gaps.filter((g) => g.reason === 'graph-semantics-blocker').length).toBeGreaterThan(0);
   });
 
   it('emits graph-semantics-blocker when the graph lacks the requested relation', () => {

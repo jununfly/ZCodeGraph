@@ -16,6 +16,8 @@ import { closeObligations, interpretQuery } from '../src/explore/closure';
 import type { AnchorMatch } from '../src/explore/anchors';
 import type { ExpansionResult } from '../src/explore/expansion';
 import type { EvidenceRelation, TracePath } from '../src/explore/obligations';
+import type { QueryInterpretation } from '../src/explore/closure';
+import { normalizeEvidenceRelation } from '../src/explore/relation-normalization';
 
 function anchor(nodeId: string): AnchorMatch {
   return {
@@ -43,6 +45,9 @@ function expansion(relations: EvidenceRelation[]): ExpansionResult {
   return {
     visited: new Map(),
     relations: new Map(relations.map((r) => [r.id, r])),
+    relationBlockers: [],
+    occurrences: [],
+    exactDuplicateOccurrences: 0,
     adjacencyRows: 0,
     rounds: 0,
     exhausted: false,
@@ -121,13 +126,21 @@ describe('Slice 3.5 — closeObligations', () => {
     expect(result.requirements.some((r) => r.kind === 'anchor')).toBe(true);
   });
 
-  it('closes invocation-site obligation via direct-call relation', () => {
+  it('does not close direction-unbound invocation obligations from touching calls', () => {
+    const rs = [rel({ id: 'r1', sourceNodeId: 'foo', targetNodeId: 'bar', semantics: 'direct-call',
+      site: { filePath: 'a.ts', startLine: 2, endLine: 2 } })];
+    const result = closeObligations(interpretQuery('foo call bar', [anchor('foo')]), [anchor('foo')], expansion(rs), []);
+    expect(result.obligations.find((o) => o.role === 'invocation-site')?.disposition).toBe('unresolved');
+    expect(result.requirements.some((r) => r.role === 'invocation-site')).toBe(false);
+  });
+
+  it('does not close multiple direction-unbound invocation obligations', () => {
     const rs = [rel({ id: 'r1', sourceNodeId: 'foo', targetNodeId: 'bar', semantics: 'direct-call' })];
     const interp = interpretQuery('foo call bar', [anchor('foo'), anchor('bar')]);
     const result = closeObligations(interp, [anchor('foo'), anchor('bar')], expansion(rs), []);
     const invObs = result.obligations.filter((o) => o.role === 'invocation-site');
     expect(invObs.length).toBeGreaterThan(0);
-    expect(invObs.every((o) => o.disposition === 'satisfied')).toBe(true);
+    expect(invObs.every((o) => o.disposition === 'unresolved')).toBe(true);
   });
 
   it('closes registration-site obligation via registration relation', () => {
@@ -135,7 +148,7 @@ describe('Slice 3.5 — closeObligations', () => {
     const interp = interpretQuery('where is foo registered', [anchor('foo')]);
     const result = closeObligations(interp, [anchor('foo')], expansion(rs), []);
     const regOb = result.obligations.find((o) => o.role === 'registration-site');
-    expect(regOb?.disposition).toBe('satisfied');
+    expect(regOb?.disposition).toBe('unresolved');
   });
 
   it('closes scheduling-site obligation via scheduling relation', () => {
@@ -143,7 +156,7 @@ describe('Slice 3.5 — closeObligations', () => {
     const interp = interpretQuery('where is foo scheduled', [anchor('foo')]);
     const result = closeObligations(interp, [anchor('foo')], expansion(rs), []);
     const schOb = result.obligations.find((o) => o.role === 'scheduling-site');
-    expect(schOb?.disposition).toBe('satisfied');
+    expect(schOb?.disposition).toBe('unresolved');
   });
 
   it('emits graph-semantics-blocker when no matching relation', () => {
@@ -152,6 +165,78 @@ describe('Slice 3.5 — closeObligations', () => {
     const regOb = result.obligations.find((o) => o.role === 'registration-site');
     expect(regOb?.disposition).toBe('unresolved');
     expect(result.gaps.some((g) => g.reason === 'graph-semantics-blocker')).toBe(true);
+  });
+
+  it('links a relation blocker to an obligation gap without replacing either identity', () => {
+    const relationId = `rel-v1-${'a'.repeat(64)}`;
+    const relation = rel({
+      id: relationId, sourceNodeId: 'foo', targetNodeId: 'bar', semantics: 'direct-call',
+      site: { filePath: 'a.ts', startLine: 2, endLine: 2 },
+    });
+    const graph = expansion([relation]);
+    graph.relationBlockers = [{
+      relationId, code: 'unavailable-candidate-identity', detail: 'candidate identity unavailable',
+    }];
+    const supporting: QueryInterpretation = {
+      interpretationGaps: [],
+      obligations: [{
+        id: 'ob-supporting-foo', role: 'supporting', required: false,
+        requirementIds: [], disposition: 'unresolved',
+      }],
+    };
+    const trace: TracePath = {
+      id: 'p1', status: 'connected', requiredRelationIds: [relationId],
+      steps: [{ relationId, semantics: 'direct-call', guards: [] }],
+    };
+    const result = closeObligations(supporting, [anchor('foo')], graph, [trace]);
+    const relationGapId = `gap-relation-${relationId}-unavailable-candidate-identity`;
+    expect(result.requirements[0]).toMatchObject({
+      relationId, requirement: 'supporting', disposition: 'omitted',
+      reasonCode: 'graph-semantics-blocker', gapId: relationGapId,
+    });
+    expect(result.obligations[0]?.gapId).toBe('gap-ob-supporting-foo');
+    expect(result.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: relationGapId, reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ id: 'gap-ob-supporting-foo', reason: 'graph-semantics-blocker' }),
+    ]));
+  });
+
+  it('retains every real relation blocker in requirement and obligation ledger links', () => {
+    const normalized = normalizeEvidenceRelation({
+      source: 'foo', target: 'bar', kind: 'calls', line: 2, column: -1,
+    }, {
+      source: {
+        id: 'foo', kind: 'function', name: 'foo', qualifiedName: 'a.ts::foo', filePath: 'a.ts',
+        language: 'typescript', startLine: 1, endLine: 5, startColumn: 0, endColumn: 1, updatedAt: 0,
+      },
+      target: {
+        id: 'bar', kind: 'function', name: 'bar', qualifiedName: 'b.ts::bar', filePath: 'b.ts',
+        language: 'typescript', startLine: 1, endLine: 5, startColumn: 0, endColumn: 1, updatedAt: 0,
+      },
+    });
+    expect(normalized.blockers.map((blocker) => blocker.code)).toEqual([
+      'invalid-occurrence-position', 'unverified-position-attribution',
+    ]);
+    const graph = expansion([normalized.relation]);
+    graph.relationBlockers = normalized.blockers;
+    const supporting: QueryInterpretation = {
+      interpretationGaps: [],
+      obligations: [{
+        id: 'ob-supporting-foo', role: 'supporting', required: false,
+        requirementIds: [], disposition: 'unresolved',
+      }],
+    };
+    const trace: TracePath = {
+      id: 'p1', status: 'connected', requiredRelationIds: [normalized.relation.id],
+      steps: [{ relationId: normalized.relation.id, semantics: 'direct-call', guards: [] }],
+    };
+    const result = closeObligations(supporting, [anchor('foo')], graph, [trace]);
+    const blockerGapIds = normalized.blockers.map((blocker) =>
+      `gap-relation-${blocker.relationId}-${blocker.code}`);
+    expect(result.requirements[0]?.relationBlockerGapIds).toEqual(blockerGapIds);
+    expect(result.requirements[0]?.gapId).toBe(blockerGapIds[0]);
+    expect(result.obligations[0]?.gapId).toBe('gap-ob-supporting-foo');
+    expect(result.gaps.map((gap) => gap.id)).toEqual(expect.arrayContaining(blockerGapIds));
   });
 
   it('does NOT silently drop an unsatisfied obligation (§460-§461)', () => {

@@ -62,7 +62,21 @@ describe('Slice 4 universal application integration', () => {
     );
     expect(result).toMatchObject({ kind: 'answer' });
     expect(result.kind === 'answer' && result.markdown).toContain('export function target');
-    expect(result.kind === 'answer' && result.report.status).toBe('complete');
+    expect(result.kind === 'answer' && result.report.coverage).toMatchObject({
+      selectedRequirements: 2,
+      returnedRequirements: 2,
+    });
+    expect(result.kind === 'answer' && result.report.coverage.gaps).toEqual([
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+      expect.objectContaining({ reason: 'graph-semantics-blocker' }),
+    ]);
+    expect(result.kind === 'answer' && result.report.coverage.gaps.every((gap) =>
+      /^gap-relation-rel-v1-[0-9a-f]{64}-unverified-position-attribution$/.test(gap.id))).toBe(true);
+    expect(result.kind === 'answer' && result.report.status).toBe('partial');
   });
 
   it('keeps default construction on legacy composition without reading the implementation env flag', async () => {
@@ -203,11 +217,11 @@ describe('Slice 4 universal application integration', () => {
     );
     expect(result.kind).toBe('answer');
     expect(result.kind === 'answer' && result.report.omissions).toContainEqual(expect.objectContaining({
-      id: expect.stringContaining('req-registration-site'),
+      id: expect.stringContaining('gap-ob-registration-site'),
       reason: 'graph-semantics-blocker',
     }));
     expect(result.kind === 'answer' && result.report.omissions).not.toContainEqual(expect.objectContaining({
-      id: expect.stringContaining('req-registration-site'),
+      id: expect.stringContaining('gap-ob-registration-site'),
       reason: 'source-unavailable',
     }));
   });

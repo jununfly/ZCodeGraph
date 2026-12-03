@@ -18,10 +18,18 @@
  * Same algorithm serves all repos (§473). No repo/framework branches.
  */
 
-import type { Edge, EdgeKind, Node } from '../types';
+import type { Edge, Node } from '../types';
 import type { ExploreReadSnapshot } from './snapshot';
 import type { AnchorMatch } from './anchors';
-import type { EvidenceRelation, RelationSemantics, EvidenceCertainty } from './obligations';
+import type { EvidenceRelation } from './obligations';
+import {
+  normalizeEvidenceRelation,
+  type NormalizedEvidenceRelation,
+  type RawOccurrenceIdentity,
+  type RelationBlocker,
+} from './relation-normalization';
+
+export { classifyEdgeSemantics, deriveEdgeCertainty } from './relation-normalization';
 
 // ===========================================================================
 // Ceilings
@@ -56,60 +64,10 @@ export interface ExpansionGraphRead {
 // ===========================================================================
 
 /**
- * Classify an edge into the contract's relation semantics (§311-§318).
- * Pure kind-based mapping — no repo-specific knowledge.
- *
- * `contains`/`imports`/`references` are non-execution per §422-§424:
- * they can assist discovery but cannot prove execution order. They
- * become `non-execution` semantics here.
+ * Semantic and certainty classification live in the pure normalization
+ * module. They remain re-exported here for the existing internal tests
+ * and callers; neither uses BFS discovery direction.
  */
-export function classifyEdgeSemantics(kind: EdgeKind): RelationSemantics {
-  switch (kind) {
-    case 'calls':
-      return 'direct-call';
-    case 'instantiates':
-      return 'direct-call';
-    case 'references':
-      return 'non-execution';
-    case 'imports':
-    case 'exports':
-      return 'non-execution';
-    case 'contains':
-      return 'non-execution';
-    case 'extends':
-    case 'implements':
-    case 'overrides':
-      // Type-level relations; they can inform dispatch boundaries but
-      // are not direct runtime calls.
-      return 'potential-dispatch';
-    case 'decorates':
-      return 'registration';
-    case 'type_of':
-    case 'returns':
-      return 'non-execution';
-    default:
-      return 'non-execution';
-  }
-}
-
-/**
- * Derive certainty from the edge's origin classifier. The contract
- * (§418-§421) is strict: a heuristic edge never becomes observed by
- * ranking highly.
- *
- * The four legacy edge origins map as follows:
- *   - `tree-sitter` / `rust-finalization`: direct AST/source facts → observed
- *   - `scip`: deterministic SCIP-indexed resolution → resolved
- *   - `heuristic`: identified static heuristic → inferred
- *   - missing/unknown: → ambiguous (alternatives retained)
- */
-export function deriveEdgeCertainty(edge: Edge): EvidenceCertainty {
-  const origin = edge.edgeOrigin;
-  if (origin === 'tree-sitter' || origin === 'rust-finalization') return 'observed';
-  if (origin === 'scip') return 'resolved';
-  if (origin === 'heuristic') return 'inferred';
-  return 'ambiguous';
-}
 
 // ===========================================================================
 // Expansion result
@@ -124,12 +82,28 @@ export interface VisitedNode {
   viaRelationId?: string;
 }
 
+/** A raw adjacency observation, retained independently of logical relation deduplication. */
+export interface RawRelationOccurrence {
+  relationId: string;
+  nodeId: string;
+  round: number;
+  readIndex: number;
+  discoveryDirection: 'outgoing' | 'incoming';
+  identity: RawOccurrenceIdentity;
+}
+
 /** Result of bounded expansion. */
 export interface ExpansionResult {
   /** All visited nodes keyed by id. */
   visited: ReadonlyMap<string, VisitedNode>;
   /** All relations discovered during expansion, keyed by id. */
   relations: ReadonlyMap<string, EvidenceRelation>;
+  /** Normalization blockers retain their relation link for the evidence ledger. */
+  relationBlockers: readonly RelationBlocker[];
+  /** Raw accepted adjacency occurrences, including exact duplicates. */
+  occurrences: readonly RawRelationOccurrence[];
+  /** Duplicate raw observations which share the full logical identity. */
+  exactDuplicateOccurrences: number;
   /** Number of adjacency rows consumed (in+out summed). */
   adjacencyRows: number;
   /** Number of BFS rounds actually executed. */
@@ -147,16 +121,11 @@ export interface ExpansionResult {
 // ===========================================================================
 
 /**
- * Compose a deterministic relation id. The id is a composite of
- * endpoints, kind/semantics, source site, origin/resolver and candidate
- * identity. Collisions retain distinct site/candidate ids rather than
- * last-write-wins.
+ * `composeRelationId()` only receives a complete normalization result;
+ * it cannot reinterpret raw metadata independently of that result.
  */
-export function composeRelationId(edge: Edge, semantics: RelationSemantics): string {
-  const site = edge.metadata && typeof (edge.metadata as Record<string, unknown>).registeredAt === 'string'
-    ? (edge.metadata as Record<string, string>).registeredAt
-    : '';
-  return `${edge.source}→${edge.target}:${edge.kind}:${semantics}:${edge.edgeOrigin ?? ''}:${site}`;
+export function composeRelationId(normalized: NormalizedEvidenceRelation): string {
+  return normalized.relation.id;
 }
 
 // ===========================================================================
@@ -179,11 +148,57 @@ export function expandFromAnchors(
 ): ExpansionResult {
   const visited = new Map<string, VisitedNode>();
   const relations = new Map<string, EvidenceRelation>();
+  const relationBlockers = new Map<string, RelationBlocker>();
+  const occurrences: RawRelationOccurrence[] = [];
+  const identityBytesByRelationId = new Map<string, string>();
+  const endpointNodes = new Map<string, Node | undefined>();
+  let exactDuplicateOccurrences = 0;
   let adjacencyRows = 0;
   let rounds = 0;
   let exhausted = false;
   let exhaustionReason: ExpansionResult['exhaustionReason'];
+  let readIndex = 0;
   const queued: Array<{ nodeId: string; round: number; viaRelationId?: string }> = [];
+
+  // Each endpoint is read at most once per expansion. This cache is scoped
+  // to the caller's existing snapshot boundary; it does not own a read view.
+  const getEndpoint = (nodeId: string): Node | undefined => {
+    if (!endpointNodes.has(nodeId)) endpointNodes.set(nodeId, graph.getNode(nodeId));
+    return endpointNodes.get(nodeId);
+  };
+
+  const acceptOccurrence = (
+    edge: Edge,
+    nodeId: string,
+    round: number,
+    discoveryDirection: 'outgoing' | 'incoming',
+  ): string => {
+    const normalized = normalizeEvidenceRelation(edge, {
+      source: getEndpoint(edge.source),
+      target: getEndpoint(edge.target),
+    });
+    const relationId = normalized.relation.id;
+    const previousBytes = identityBytesByRelationId.get(relationId);
+    if (previousBytes !== undefined) {
+      if (previousBytes !== normalized.rawOccurrenceIdentity.canonicalHex) {
+        throw new Error(`graph-unavailable: relation identity collision: ${relationId}`);
+      }
+      exactDuplicateOccurrences += 1;
+    } else {
+      identityBytesByRelationId.set(relationId, normalized.rawOccurrenceIdentity.canonicalHex);
+      relations.set(relationId, normalized.relation);
+    }
+    occurrences.push({
+      relationId, nodeId, round, readIndex, discoveryDirection,
+      identity: normalized.rawOccurrenceIdentity,
+    });
+    readIndex += 1;
+    for (const blocker of normalized.blockers) {
+      const key = `${relationId}:${blocker.code}`;
+      if (!relationBlockers.has(key)) relationBlockers.set(key, blocker);
+    }
+    return relationId;
+  };
 
   // Seed with anchors (round 0).
   for (const a of anchors) {
@@ -217,22 +232,9 @@ export function expandFromAnchors(
     }
     adjacencyRows += rowsForNode;
 
-    // Process outgoing edges.
+    // Process outgoing edges without reversing the graph relation.
     for (const edge of outgoing) {
-      const semantics = classifyEdgeSemantics(edge.kind);
-      const relationId = composeRelationId(edge, semantics);
-      if (!relations.has(relationId)) {
-        relations.set(relationId, {
-          id: relationId,
-          sourceNodeId: edge.source,
-          targetNodeId: edge.target,
-          kind: edge.kind,
-          semantics,
-          certainty: deriveEdgeCertainty(edge),
-          provenance: { origin: edge.edgeOrigin },
-          residuals: [],
-        });
-      }
+      const relationId = acceptOccurrence(edge, nodeId, current.round, 'outgoing');
       // Visit target.
       if (!visited.has(edge.target)) {
         if (visited.size >= EXPANSION_WORK_CEILING.maxUniqueVisitedNodes) {
@@ -247,22 +249,9 @@ export function expandFromAnchors(
 
     if (exhausted) break;
 
-    // Process incoming edges.
+    // Process incoming edges, preserving source -> target in the relation.
     for (const edge of incoming) {
-      const semantics = classifyEdgeSemantics(edge.kind);
-      const relationId = composeRelationId(edge, semantics);
-      if (!relations.has(relationId)) {
-        relations.set(relationId, {
-          id: relationId,
-          sourceNodeId: edge.source,
-          targetNodeId: edge.target,
-          kind: edge.kind,
-          semantics,
-          certainty: deriveEdgeCertainty(edge),
-          provenance: { origin: edge.edgeOrigin },
-          residuals: [],
-        });
-      }
+      const relationId = acceptOccurrence(edge, nodeId, current.round, 'incoming');
       // Visit source.
       if (!visited.has(edge.source)) {
         if (visited.size >= EXPANSION_WORK_CEILING.maxUniqueVisitedNodes) {
@@ -279,6 +268,9 @@ export function expandFromAnchors(
   return {
     visited,
     relations,
+    relationBlockers: [...relationBlockers.values()],
+    occurrences,
+    exactDuplicateOccurrences,
     adjacencyRows,
     rounds,
     exhausted,

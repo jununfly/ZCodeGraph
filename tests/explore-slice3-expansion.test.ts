@@ -12,7 +12,24 @@
  *   - every read binds to the fixed snapshot
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const collision = vi.hoisted(() => ({ digest: undefined as string | undefined }));
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return {
+    ...actual,
+    createHash: (algorithm: string) => {
+      const hash = actual.createHash(algorithm);
+      const digest = hash.digest.bind(hash);
+      hash.digest = ((encoding?: import('node:crypto').BinaryToTextEncoding) => {
+        if (collision.digest !== undefined && encoding === 'hex') return collision.digest;
+        return encoding === undefined ? digest() : digest(encoding);
+      }) as typeof hash.digest;
+      return hash;
+    },
+  };
+});
 import {
   EXPANSION_WORK_CEILING,
   classifyEdgeSemantics,
@@ -22,6 +39,7 @@ import {
   type ExpansionGraphRead,
 } from '../src/explore/expansion';
 import { makeSnapshotIdentity } from '../src/explore/snapshot';
+import { normalizeEvidenceRelation } from '../src/explore/relation-normalization';
 import { InMemoryExploreReadSnapshot } from '../src/explore/snapshot-observer';
 import type { AnchorMatch } from '../src/explore/anchors';
 import type { Edge } from '../src/types';
@@ -110,24 +128,30 @@ describe('Slice 3.3 — edge certainty', () => {
 describe('Slice 3.3 — relation id', () => {
   it('is deterministic for the same edge', () => {
     const e = edge({ source: 'a', target: 'b', kind: 'calls', edgeOrigin: 'tree-sitter' });
-    const id1 = composeRelationId(e, 'direct-call');
-    const id2 = composeRelationId(e, 'direct-call');
+    const id1 = composeRelationId(normalizeEvidenceRelation(e, {}));
+    const id2 = composeRelationId(normalizeEvidenceRelation(e, {}));
     expect(id1).toBe(id2);
   });
 
   it('differs when endpoints differ', () => {
     const e1 = edge({ source: 'a', target: 'b', kind: 'calls' });
     const e2 = edge({ source: 'a', target: 'c', kind: 'calls' });
-    expect(composeRelationId(e1, 'direct-call')).not.toBe(composeRelationId(e2, 'direct-call'));
+    expect(composeRelationId(normalizeEvidenceRelation(e1, {})))
+      .not.toBe(composeRelationId(normalizeEvidenceRelation(e2, {})));
   });
 
   it('includes registration site from metadata', () => {
     const e = edge({
-      source: 'a', target: 'b', kind: 'calls',
+      source: 'a', target: 'b', kind: 'decorates',
       metadata: { registeredAt: 'routes.ts:5' } as Edge['metadata'],
     });
-    const id = composeRelationId(e, 'registration');
-    expect(id).toContain('routes.ts:5');
+    const first = composeRelationId(normalizeEvidenceRelation(e, {}));
+    const second = composeRelationId(normalizeEvidenceRelation(e, {}));
+    expect(first).toBe(second);
+    expect(first).toMatch(/^rel-v1-[0-9a-f]{64}$/);
+    expect(first).not.toBe(composeRelationId(normalizeEvidenceRelation(
+      edge({ source: 'a', target: 'b', kind: 'decorates' }), {},
+    )));
   });
 });
 
@@ -225,6 +249,65 @@ describe('Slice 3.3 — expandFromAnchors', () => {
     const snap = snapshot();
     snap.invalidate();
     expect(() => expandFromAnchors([anchor('a')], graph({}, {}), snap)).toThrow(/snapshot-lost/);
+  });
+
+  it('normalizes both discovery directions without reversing the graph relation', () => {
+    const e = edge({ source: 'a', target: 'b', kind: 'calls', line: 4, column: 2 });
+    const nodes = {
+      a: { id: 'a', filePath: 'a.ts', startLine: 1, endLine: 8 },
+      b: { id: 'b', filePath: 'b.ts', startLine: 1, endLine: 8 },
+    };
+    const graph: ExpansionGraphRead = {
+      getOutgoingEdges: (id) => id === 'a' ? [e] : [],
+      getIncomingEdges: (id) => id === 'b' ? [e] : [],
+      getNode: (id) => nodes[id as 'a' | 'b'] as never,
+    };
+    const result = expandFromAnchors([anchor('a'), anchor('b')], graph, snapshot());
+    const relation = [...result.relations.values()][0];
+    expect(result.relations.size).toBe(1);
+    expect(relation).toMatchObject({ sourceNodeId: 'a', targetNodeId: 'b', site: undefined });
+    expect(result.relationBlockers.some((blocker) => blocker.relationId === relation.id
+      && blocker.code === 'unverified-position-attribution')).toBe(true);
+    expect(result.occurrences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ relationId: relation.id, discoveryDirection: 'outgoing' }),
+      expect.objectContaining({ relationId: relation.id, discoveryDirection: 'incoming' }),
+    ]));
+  });
+
+  it('does not collapse distinct call sites or hide an exact duplicate occurrence', () => {
+    const first = edge({ source: 'a', target: 'b', kind: 'calls', line: 4, column: 0 });
+    const second = edge({ source: 'a', target: 'b', kind: 'calls', line: 5, column: 0 });
+    const graph: ExpansionGraphRead = {
+      getOutgoingEdges: (id) => id === 'a' ? [first, first, second] : [],
+      getIncomingEdges: () => [],
+      getNode: () => undefined,
+    };
+    const result = expandFromAnchors([anchor('a')], graph, snapshot());
+    expect(result.relations.size).toBe(2);
+    expect(result.occurrences).toHaveLength(3);
+    expect(result.exactDuplicateOccurrences).toBe(1);
+  });
+
+  it('fails closed when a relation ID is re-entered with different canonical bytes', () => {
+    const first = edge({ source: 'a', target: 'b', kind: 'calls', line: 4, metadata: { via: 'first' } });
+    const second = edge({ source: 'a', target: 'b', kind: 'calls', line: 5, metadata: { via: 'second' } });
+    const graph: ExpansionGraphRead = {
+      getOutgoingEdges: (id) => id === 'a' ? [first, second] : [],
+      getIncomingEdges: () => [],
+      getNode: () => undefined,
+    };
+    collision.digest = '0'.repeat(64);
+    try {
+      expect(() => expandFromAnchors([anchor('a')], graph, snapshot())).toThrow(/relation identity collision/);
+    } finally {
+      collision.digest = undefined;
+    }
+  });
+
+  it('fails the operation instead of silently dropping an unsupported raw edge', () => {
+    const bad = edge({ source: 'a', target: 'b', kind: 'calls', metadata: { when: new Date() } });
+    expect(() => expandFromAnchors([anchor('a')], graph({ a: [bad] }, {}), snapshot()))
+      .toThrow(/unsupported-raw-metadata/);
   });
 
   it('records relations with correct semantics and certainty', () => {
