@@ -750,20 +750,18 @@ durable-citation: forbidden
 promote-via: ADR|design|contract|runtime-evidence
 -->
 
-> 数据文件: `semantic-retrieval-roadmap.json` | 最后更新: 2026-12-02 16:36:20
+> 数据文件: `semantic-retrieval-roadmap.json` | 最后更新: 2026-12-03 12:00:56
 
 [~][X+] 1. 语义检索独立项目：真实基准、效果验证与证据门控集成
     ├── [ ][X+] 1-8. 跨线治理与执行前置
     │   └── [~][X+] 1-8-2. ZJ-0015 执行前置授权
     │   ... 该层还有 1 个兄弟，0 个 in_progress ▸
     ... 该层还有 8 个兄弟，1 个 in_progress ▸
-<details><summary>阻塞链：5 个节点被阻塞</summary>
+<details><summary>阻塞链：3 个节点被阻塞</summary>
 
 - 1-4. 验证 Agent Sufficiency 净收益并审批 opt-in 集成 ← e9: 1-8-2. ZJ-0015 执行前置授权 [~]
-- 1-9-11. 五固定 commit 开发矩阵独立评审 ← e23: 1-9-16. P1：关系归一化 [ ], e24: 1-9-17. P2：真实有界读取 [ ], e25: 1-9-18. P3：固定 read-view [ ], e26: 1-9-19. D：Express 提取与身份修复 [ ], e27: 1-9-20. P0 剩余语言缺口：Flask/Django/Go 图提取 [ ]
+- 1-9-11. 五固定 commit 开发矩阵独立评审 ← e23: 1-9-16. P1：关系归一化（首个 v1 澄清已批准；P1-b/c/d 复验中） [~], e24: 1-9-17. P2：真实有界读取 [ ], e25: 1-9-18. P3：固定 read-view [ ], e26: 1-9-19. D：Express 提取与身份修复 [ ], e27: 1-9-20. P0 剩余语言缺口：Flask/Django/Go 图提取 [ ]
 - 1-9-15. P0b Java overload 有界实现 ← e21: 1-8-1. ADR-0011 整体实现债务 [ ], e22: 1-8-2. ZJ-0015 执行前置授权 [~]
-- 1-9-15-5. Task #5：固定 Spring baseline/patched 验收与兼容矩阵 ← e19: 1-9-15-4. Task #3：受限 ResolutionAccessModel 与精确 overload resolver [ ]
-- 1-9-15-6. P0b Standards/Spec 独立实施复审 ← e20: 1-9-15-5. Task #5：固定 Spring baseline/patched 验收与兼容矩阵 [ ]
 
 </details>
 

@@ -2432,7 +2432,7 @@
       "id": "1-9-15",
       "uid": "01a208349a0d-15695bb2e9",
       "label": "P0b Java overload 有界实现",
-      "status": "in_progress",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9",
       "children": [
@@ -2726,7 +2726,7 @@
       "id": "1-9-15-4",
       "uid": "01a20d75bf12-ca85654d7d",
       "label": "Task #3：受限 ResolutionAccessModel 与精确 overload resolver",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
@@ -2803,7 +2803,7 @@
       "id": "1-9-15-5",
       "uid": "01a20d75c0bf-b703c6b7c2",
       "label": "Task #5：固定 Spring baseline/patched 验收与兼容矩阵",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
@@ -2830,7 +2830,7 @@
       "id": "1-9-15-6",
       "uid": "01a20d75c267-6ffb696697",
       "label": "P0b Standards/Spec 独立实施复审",
-      "status": "pending",
+      "status": "completed",
       "mode": "explore",
       "parent": "1-9-15",
       "children": [],
@@ -2850,14 +2850,101 @@
     "1-9-16": {
       "id": "1-9-16",
       "uid": "01a230931fd9-9a07cc5fc1",
-      "label": "P1：关系归一化",
-      "status": "pending",
+      "label": "P1：关系归一化（首个 v1 澄清已批准；P1-b/c/d 复验中）",
+      "status": "in_progress",
       "mode": "explore",
       "parent": "1-9",
       "children": [],
-      "decisions": [],
-      "notes": "",
-      "layer": "plan"
+      "decisions": [
+        {
+          "q": "本轮 P1 的授权范围与完成标准是什么？",
+          "answer": "Human 于 2026-12-02 明确仅做 P1 详细 Plan/边界冻结，不授权产品实现。完成标准为：基于冻结设计与 A0 真实证据，定义 Edge→EvidenceRelation 的 source site、provenance、方向和复合 ID 规范，给出兼容/迁移、测试矩阵、回滚与分阶段计划，并经过独立 Standards/Spec 评审；不改产品代码、不跑新索引、不完成 P1 实施、不进入 P2/P3/A0-R/B/C。",
+          "note": ""
+        },
+        {
+          "q": "P1 Plan 的三轮独立 Standards/Spec 评审结果与最终冻结哈希是什么？",
+          "answer": "2026-12-02 初评 B1-B8=revise；第二轮 B1/B3/B5-B8 closed、B2/B4 与 F1-F5 阻断=revise；终审针对技术送审稿 SHA-256 8a1ea3400d38dad190101fd63b02a5597a4f0e21e6224e2047b7f73eed649a7c 给出 approve（仅 Plan），B1-B8/F1-F5 全 closed。随后只登记 approve、修正失效 A0 链接并重算：最终 docs/plans/p1-relation-normalization-plan.md SHA-256=4140731b46193461347ed925ab0defe25b785276cc82ea43b2a870696c00c007。机械 validator PASS；manual-impact WARN 经独立终审接受，限默认 CLI/MCP/ToolResult/无障碍不变，显式 universal-v1 skeleton ID 会变。完整逐轮结论和最小修正记录见 Plan Review record；终审代理 agent-7e8e1e38-17d4-48a9-b1ba-8a65f745e2c7 只读，未改文件。",
+          "note": ""
+        },
+        {
+          "q": "冻结时使用的证据 fixed-point 和后续实施门是什么？",
+          "answer": "Plan 只读代码 fixed-point=4a695a0c89ea65bb96984de4fe9ae9258dbc91c6；A0 source=a5db45766d01c94e925780b60b96cbee52926d0e；A0 observations SHA-256=0808943cebf4b9cf78e12d7f82a30edd83bc353ee52f20f276fe5acb055d360b，run-a0.mjs=80f010d46c5dc824f72d80861ccd4c93ff0cf85c53e1f8aca0bc9e31c5c2e97a，a0-report.md=62c4c40f768613c309d56657bf620d11a07ee6abeba51976c454bceb313df3c2；合同 SHA-256=8597de2bf642b1f452b5e5ba95237a81c3d5f9c8030970dbbc54278614474c31，性能基线=0265d50e4c7a7dc987f92c2465814a4ef64d4c3064d14e7a0708519f5c30f327。实施仍 blocking：需 Human 新授权并指派 owner、冻结实现 fixed-point；之后 P1-a..d 分切片，canonical vectors/raw occurrence replay/fail-closed/兼容/性能/独立实施复审缺一不可。Plan 完成 != P1 实现完成，不解锁 P2/P3/A0-R/B/C/D/五仓复验。",
+          "note": ""
+        },
+        {
+          "q": "P1-a..d 实施授权、owner、fixed-point 和测试 seam 如何确定？",
+          "answer": "Human 于 2026-12-02 明确授权按合理次序开始 P1-a..d，属于 Product execution；执行代理承担本轮 graph/evidence/evaluation/performance 实施 owner，独立 Standards/Spec 代理负责实施复审。实现源码 fixed-point=4a695a0c89ea65bb96984de4fe9ae9258dbc91c6，已确认 src/tests 无未提交 delta；既有 docs/plans 冻结变更与 tmp 保留不回退。运行 Node=v22.22.2、npm=10.9.7。批准 seam=纯规范化 helper/canonical vectors、expandFromAnchors、universal-v1 闭包与账本、固定快照只读重放。每切片独立红绿，P1 不解锁 P2/P3/A0-R/B/C/D/五仓复验，不 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "P1-a 纯规范化与位置归属的定向结果是什么？",
+          "answer": "P1-a 定向 seam tests/explore-p1-relation-normalization.test.ts=10/10，tsc --noEmit=PASS。新增内部 relation-normalization helper：完整 raw metadata canonical RawValue、长度前缀/u32/UTF-16排序、lone surrogate/-0/NaN/Infinity/bigint 区分、rel-v1-SHA256 ID、shared path grammar、registeredAt 独立解析、candidate 不反造、hostile metadata graph-unavailable。producer 默认 unverified；普通非 framework AST materialization 及 rust-local-exact-reference 按现有持久化 resolvedBy 归属，framework/synthetic/Go cross-file contains 不伪造 site。独立 raw byte fixture 首次因测试手写长度前缀/true tag 错误失败，已按 frozen grammar 修正 fixture 后通过，非放宽实现。P1-a 定向通过不等于整切片或全库回归完成，继续 P1-b。",
+          "note": ""
+        },
+        {
+          "q": "P1-b/c 的实现与当前定向验证结果是什么？",
+          "answer": "P1-b 已统一 normalizeEvidenceRelation 入口，保留原始 source->target，按 relation ID 去重，另存 occurrence/blocker/exactDuplicateOccurrences 并缓存端点 Node；遍历 ceiling 不变。P1-c 对缺少结构化 role/target/direction 的机制义务不再借 touching edge/registeredAt 满足；relation blocker 以稳定 gap-relation ID 入账，operation blocker 阻止 complete，definition 仍可独立满足。六份受影响测试共 101/101 PASS，tsc --noEmit PASS。producer 归属与全量重放/独立复审仍在 P1-d，不能外推为全 P1 完成。",
+          "note": ""
+        },
+        {
+          "q": "P1-d 重放的旧基线如何获得可信独立性？",
+          "answer": "从固定 HEAD 4a695a0c89ea65bb96984de4fe9ae9258dbc91c6 的 expansion.ts 逐字移植旧转换与 composeRelationId，旧源码 SHA-256=95be239ef0b6daf100062f905a50da0771dbc2d8236ed6e7ad827719de082007；不从当前 dist 动态提取。新/旧共用同一固定 graph adapter、seed 和 ceilings；源码 acquisition 分开验收，DB 同时校验 size/mtime/SHA-256，Windows 性能仅诊断。",
+          "note": ""
+        },
+        {
+          "q": "独立生产链审计后的 P1-a 最小修复决策是什么？",
+          "answer": "采纳 4 项 P0 发现并回退原任意非-framework resolvedBy 归属：仅登记经独立原始源码位置合同证实的 resolver/kind seam，未登记 producer 均 unverified。ID 移除与 raw metadata 重复的原始 sourceFileRaw 段；顶层/lone-surrogate/replacement rune 字符串统一 canonical 化，拒绝 non-enumerable/symbol/accessor 等不安全对象。既有 canonical golden 不再冻结旧语法，仅保留独立手写 raw-object 编码并计算新 golden；不改 rel-v1 已冻结编码规则。重放触顶时分开报告 BFS 有序前缀和纯规范化乱序对照，不放宽 ceilings。",
+          "note": ""
+        },
+        {
+          "q": "P1-a 旧持久化 Edge 的位置归属如何不伪造 producer 合同？",
+          "answer": "现有 createEdges/createPersistableEdges 仅保留 resolvedBy/confidence/line/column，rowToEdge 也无原始 producer 与 occurrence 文件；Spring/framework extractor 可经普通 matcher 得到 exact-match，rust-local-exact-reference 亦无足够源文件证明。因此读取侧不得由 resolver 或 origin 反推 source-proven：旧持久化 positioned edges 默认 unverified，保留 graph assertion 和 blocker；仅另行证实、版本化且由既有字段可判定的 producer 合同可登记 source-proven。本轮不改 schema/EXTRACTION_VERSION/索引写链，不为恢复 site 覆盖率新增不可信 metadata。",
+          "note": ""
+        },
+        {
+          "q": "duplicate clues 场景由 complete 变 partial 是否是实现回归？",
+          "answer": "不是 duplicate requirement 回归。固定 real universal-v1 集成中两个 definition obligations 均 satisfied，两个 req-def-* 均 returned；partial 仅由 6 个 operation-level unverified-position-attribution relation blockers 引发。按冻结 Plan §6 任一 normalization blocker 均禁止 complete，因此更新该测试为：仍验证同一事实的 2 个返回 definition requirements，并验证 blocker 入账与 partial，不能改回 complete 或放松归属规则。",
+          "note": ""
+        },
+        {
+          "q": "独立 Standards/Spec 实施复核发现的 canonical 阻断是什么？",
+          "answer": "独立 agent-e0303ad9-1c74-4239-a8ca-608e759e0b31 只读复核：直接删除 sourceFileRaw 会把 /abs、../a、C:/a 等不同非法 source path 折叠为同一 rel-v1，触发 Plan §5 停止条件；合法路径宜只编码 normalized path，非法路径须保留原 RawValue。既有含 sourceFileRaw 的 golden 是否为已冻结 v1，或可在首实施中作废错误草案，需 Human/owner 澄清，不得实现者自行升 rel-v2。Plan 的 arity 编码整数未给宽度/端序，当前十进制 UTF-8 虽确定但不能独立复算冻结 golden。observation record 尚缺 Plan 明列 rawLine/rawColumn；composeRelationId 仍接受 raw Edge/semantics 和默认空端点，不符合完整 normalization result seam。always-unverified 对当前持久化 Edge 可作为保守政策，但不证明任何 producer 正向覆盖。",
+          "note": ""
+        },
+        {
+          "q": "Human 对 canonical 首个 v1 规范阻断作何裁决？",
+          "answer": "Human 于 2026-12-02 选择 A：一次性明确首个 v1。书面确认当前未发布/未合入、仅在未提交实施草案中的错误 canonical golden 作废，不构成既有 v1 兼容承诺；冻结首个合规 relation-v1 文法：合法路径仅编码 normalized path，非法路径编码原 RawValue；observation record 明列 rawLine/rawColumn；candidate arity present=0x01+bytes(u64 big-endian)，值域为既有非负安全整数；composeRelationId 只接完整 normalization result。先将限定性澄清写入 Plan 并由独立 Standards/Spec 复核，再实现，不扩 P2/P3/schema/API 范围。",
+          "note": ""
+        },
+        {
+          "q": "P1-a 澄清后首轮字节复核新增哪些限定修正？",
+          "answer": "按已批准 Plan 而非实现输出修复：candidate arity tagged present 必须包含内层 bytes 长度 u32(8)，即 0x01+u32(8)+u64be(n)，原 9-byte option 草案及测试 golden 作废；root-relative UTF-8 路径拒绝 lone surrogate，非法原值仅保留在 sourceFileRaw/raw metadata；新增 missing-target-node 以纠正误诊，不改变公开协议或索引。registration 独立 fixture 的 RawValue 对象 key/value 均带 bytes 长度，metadata=92 bytes；最小 golden 不受影响。",
+          "note": ""
+        },
+        {
+          "q": "五仓重放首轮的 Spring 乱序摘要差异是什么？",
+          "answer": "首轮五仓均 A0 可比、DB 不变、ID collision=0、direction violation=0，旧 19942/固定 2237 可复放；新 raw=36209、exact duplicate=12068、logical=24141。Spring 无 ceiling 时 identity/blocker 均一致而 semantic digest 不同，定向复现证明按 relation ID 对齐的全部 projection 0 差异；根因是 replay 脚本的数组首项排序比较器 a < b[0]，非生产归一化。已仅改为 a < b 并重跑，未改 ceiling/生产代码/基线。纯 normalization rawInputPermutation 首轮五仓已全一致。",
+          "note": ""
+        },
+        {
+          "q": "双 blocker 链接收尾采用哪些已批准 seam 和最小行为？",
+          "answer": "Human 于 2026-12-03 明确授权 Product execution：补齐 blocker 双 gap 链接及测试后重跑定向/联合验证、独立复审。固定主工作区 HEAD=4a695a0c89ea65bb96984de4fe9ae9258dbc91c6 及现有未提交 P1 delta；seam 仍为 closeObligations 与 deliverExploreAnswer/内部 CoverageLedger。relation blocker 在 requirement.gapId 保留 gap-relation-*，同时 obligation 必须关联稳定的 gap-ob-*，不能由 relation gap ID 替代 obligation gap ID；disposition 顺序保持 unresolved links -> omitted -> degraded -> returned。补 supporting requirement + required obligation 与无 obligation 引用的 operation blocker 负例。不进入 P2/P3/A0-R/B/C/D，不 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "relation-blocker 双 gap 收尾的实现、验证与独立复审结果是什么？",
+          "answer": "已在 closeObligations 修复 relation blocker 关联：requirement.gapId 保留首个 gap-relation-*，新增内部 relationBlockerGapIds 保留全部 blocker，obligation 独立使用 gap-ob-*；required obligation 不被 supporting requirement 替代，canonical duplicate 合并保留完整链接，operation blocker 仍阻止 complete。真实双 blocker、required/supporting、operation 和 duplicate 负例已覆盖；定向/联合六文件 115/115 PASS，tsc --noEmit PASS，git diff --check PASS。独立 Standards approve，Spec 首轮 revise 指出多 blocker 丢链，修复后第二轮 approve；复审证据在 .workbuddy/agent-eval/2026-12-03-p1-blocker-link-review/。仅本双 gap 收尾局部 verified，不代表完整 P1/A0-R 或生产准入；未 commit/push/PR。",
+          "note": ""
+        },
+        {
+          "q": "额外全库普通构建回归的终态如何记录，是否改变本轮局部结论？",
+          "answer": "2026-12-03 全量 vitest run --exclude=tests/evaluation/** 终态为 6 failed / 224 passed / 6 skipped files，26 failed / 3220 passed / 39 skipped tests，23m35s；不是全库通过。红项文件为 cli-embedding-operation、frameworks-integration、index-write-lease-adapter-matrix、index-write-lease、native-process-supervision、rust-index-engine-cli-language-smoke。普通构建 native fault-injection 未生效表现为 unlock 不拒绝、锁失败仍 acquired、隐藏参数 unknown、writer PID 缺失；另有 Java initial-full-rebuild-only 拒绝既有 fixture、Windows EBUSY、Rust lib.rs parse gap 与 Java overload 错误边。本轮未修改这些实现，不能据运行归因或豁免为产品正确；保持单独未解决验证债。P1 六文件在全量中亦通过，但不抵消上述红项，不改变局部 approve 的限定范围。",
+          "note": ""
+        }
+      ],
+      "notes": "P1-a..d 已获 Human 显式 Product execution 授权；fixed-point=4a695a0c89ea65bb96984de4fe9ae9258dbc91c6。Human 选择 first-valid-v1 五项澄清并获独立 approve。非法路径条件编码、observation 原始位置、arity u64 与完整结果 compose seam 已实现；独立复核另修正 arity 内层 bytes(8)、UTF-8 path 拒绝 lone surrogate/分隔控制字符和 missing-target-node 诊断。P1-a 定向 21/21，含独立固定 hex/构造器/生产三方 golden、真实 SQLite persistence/rowToEdge 负例；tsc/diff check 通过。P1-b/c 六文件组合复验中，P1-d 固定快照、兼容/性能诊断和独立终审仍未完成。不进入 P2/P3/A0-R/B/C/D/五仓复验，不自动 commit/push/PR。",
+      "layer": "plan",
+      "rounds": 2
     },
     "1-9-17": {
       "id": "1-9-17",
@@ -2910,7 +2997,7 @@
   },
   "metadata": {
     "created": "2026-11-02 21:49:01",
-    "updated": "2026-12-02 16:36:20",
+    "updated": "2026-12-03 12:00:56",
     "md_file": "SEMANTIC-RETRIEVAL-ROADMAP.md"
   },
   "edges": [
